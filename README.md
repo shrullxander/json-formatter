@@ -37,6 +37,16 @@ printf '{"a": 1}\n{"b": 2}\n' | python json_formatter.py --jsonl
 printf '{"a": 1}\n{"b": 2}\n' | python json_formatter.py --jsonl --minify
 printf '{"a": 1}\nnot json\n{"b": 2}\n' | python json_formatter.py --jsonl
 python json_formatter.py data.jsonl --jsonl --check
+
+# Extract a value by key path (output is still formatted JSON)
+echo '{"a": {"b": [10, 20, 30]}}' | python json_formatter.py --query a.b[1]
+# 20
+echo '{"users": [{"name": "ada"}, {"name": "bob"}]}' | python json_formatter.py --query users[0].name
+# "ada"
+echo '{"a": 1}' | python json_formatter.py --query a
+# 1
+echo '{"a": {"b": 2}}' | python json_formatter.py --query a.b --minify
+# 2
 ```
 
 ## JSON Lines mode (`--jsonl`)
@@ -58,14 +68,49 @@ line, each formatted independently (same `--minify`, `--sort-keys`, and
 - **An empty or blank-only input is valid** in JSONL mode (zero documents,
   no output, exit 0).
 - With `--check`, nothing is printed; exit 0 means every line is valid.
+- Lines are split on `\n` only, so a U+2028/U+2029 character inside a JSON
+  string does not split the document (previously `splitlines()` broke such
+  a valid line into two invalid fragments).
+
+## Key-path extraction (`--query`)
+
+`--query PATH` prints only the value at `PATH`, still as formatted JSON
+(scalars print as JSON: `20`, `"ada"`, `true`, `null`; objects and arrays
+print pretty or minified like any other output, and `--sort-keys` /
+`--indent` still apply). `PATH` is a dot-separated key path with optional
+array indexes:
+
+| Path | Meaning |
+|------|---------|
+| `name` | top-level key `name` |
+| `a.b` | nested object keys |
+| `a.b[0]` | first element of array `a.b` |
+| `a[1].b` | key `b` of the second element of `a` |
+| `[0].name` | key `name` of the first element of a top-level array |
+| `a[0][1]` | chained indexes |
+
+Errors are reported on stderr with a specific message and exit code 1
+(in `--jsonl` mode the offending line is reported with its line number and
+the remaining lines still process):
+
+- **Missing key:** `error: --query 'a.x': key 'x' not found`
+- **Index out of range:** `error: --query 'a[5]': index [5] out of range (array length 2)`
+- **Wrong type:** `error: --query 'a.b': cannot get key 'b' from list (expected object)`,
+  or `cannot index [0] into dict (expected array)`
+- **Malformed path** (empty path, `a..b`, `.a`, `a.`, `a[`, `a[x]`, `a[-1]`):
+  exit code 2, e.g. `error: invalid --query path 'a..b': unexpected '.'`
+
+With `--check`, `--query` also validates that the path resolves: exit 0
+only if the JSON is valid *and* the path exists. Keys containing `.`, `[`,
+or `]` cannot be addressed by a path.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0 | Success (or valid JSON with `--check`) |
-| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid) |
-| 2 | Bad argument (e.g. negative `--indent`) |
+| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve |
+| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path) |
 
 Invalid JSON produces a clean one-line error on stderr, e.g.:
 

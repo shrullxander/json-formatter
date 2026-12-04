@@ -4,12 +4,19 @@
 Usage:
     python json_formatter.py [FILE] [--minify] [--sort-keys] [--indent N] [--check]
     python json_formatter.py [FILE] --jsonl [--minify] [--sort-keys] [--indent N] [--check]
+    python json_formatter.py [FILE] --query a.b[0]
 
 If FILE is omitted, JSON is read from stdin. Output goes to stdout.
 
 With --jsonl, input is JSON Lines: one JSON document per line. Blank lines
 are skipped; a line that fails to parse is reported on stderr with its line
 number and processing continues with the next line.
+
+With --query PATH, only the value at PATH is printed (still as formatted
+JSON). PATH is a dot-separated key path with optional array indexes, e.g.
+"a.b[0]", "a[1].b", "users[0].name", or a plain key such as "name". A missing
+key, an out-of-range index, or a lookup through the wrong type is an error
+(exit 1; in --jsonl mode the offending line is reported and the rest continue).
 
 Exit codes:
     0  success (or valid JSON with --check)
@@ -67,6 +74,13 @@ def parse_args(argv=None):
              "blank lines are skipped, bad lines are reported "
              "with their line number without aborting",
     )
+    parser.add_argument(
+        "--query",
+        metavar="PATH",
+        default=None,
+        help="extract the value at key path PATH, e.g. a.b[0], a[1].b, "
+             "users[0].name, or a plain key; output is still formatted JSON",
+    )
     return parser.parse_args(argv)
 
 
@@ -87,6 +101,78 @@ def read_input(path):
         sys.exit(1)
 
 
+class QueryError(ValueError):
+    """A --query path is malformed or does not resolve against a document."""
+
+
+def parse_query(path):
+    """Parse a key path like "a.b[0]" into [('key', 'a'), ('key', 'b'), ('index', 0)].
+
+    Raises QueryError on a malformed path (empty path, leading/trailing or
+    doubled '.', missing ']', non-numeric index). Keys may not contain '.',
+    '[' or ']'; use bracket indexes only for arrays.
+    """
+    if not path:
+        raise QueryError("empty --query path")
+    tokens = []
+    i, n = 0, len(path)
+    while i < n:
+        ch = path[i]
+        if ch == ".":
+            raise QueryError(f"invalid --query path {path!r}: unexpected '.'")
+        if ch == "[":
+            j = path.find("]", i)
+            if j == -1:
+                raise QueryError(f"invalid --query path {path!r}: missing ']'")
+            inner = path[i + 1:j]
+            if not inner.isdigit():
+                raise QueryError(
+                    f"invalid --query path {path!r}: bad array index {inner!r}")
+            tokens.append(("index", int(inner)))
+            i = j + 1
+        else:
+            j = i
+            while j < n and path[j] not in ".[":
+                j += 1
+            tokens.append(("key", path[i:j]))
+            i = j
+        if i < n and path[i] == ".":
+            i += 1
+            if i >= n:
+                raise QueryError(
+                    f"invalid --query path {path!r}: must not end with '.'")
+    return tokens
+
+
+def extract_query(data, tokens, path):
+    """Walk *data* along parsed *tokens*; return the value found.
+
+    Raises QueryError with a specific message when a key is missing, an
+    index is out of range, or a step meets the wrong JSON type.
+    """
+    current = data
+    for kind, step in tokens:
+        if kind == "key":
+            if not isinstance(current, dict):
+                raise QueryError(
+                    f"--query {path!r}: cannot get key {step!r} from "
+                    f"{type(current).__name__} (expected object)")
+            if step not in current:
+                raise QueryError(f"--query {path!r}: key {step!r} not found")
+            current = current[step]
+        else:  # index
+            if not isinstance(current, list):
+                raise QueryError(
+                    f"--query {path!r}: cannot index [{step}] into "
+                    f"{type(current).__name__} (expected array)")
+            if step >= len(current):
+                raise QueryError(
+                    f"--query {path!r}: index [{step}] out of range "
+                    f"(array length {len(current)})")
+            current = current[step]
+    return current
+
+
 def format_json(data, args):
     """Serialize one parsed JSON value according to the formatting flags."""
     if args.minify:
@@ -96,15 +182,22 @@ def format_json(data, args):
                       indent=args.indent)
 
 
-def process_jsonl(raw, args):
+def process_jsonl(raw, args, query_tokens=None):
     """Process JSON Lines input.
 
     Blank lines are skipped. Each non-blank line is parsed on its own;
     a bad line is reported on stderr with its line number and does not
-    stop the rest of the file. Returns 0 if every line was valid, else 1.
+    stop the rest of the file. With --query, a line whose document does
+    not resolve the path is reported the same way. Returns 0 if every
+    line was valid, else 1.
+
+    Lines are split on '\\n' only. str.splitlines() would also split on
+    U+2028/U+2029 and other Unicode line boundaries, which are legal
+    inside a JSON string, silently breaking a valid document into two
+    invalid fragments.
     """
     had_error = False
-    for lineno, line in enumerate(raw.splitlines(), start=1):
+    for lineno, line in enumerate(raw.split("\n"), start=1):
         if not line.strip():
             continue
         try:
@@ -113,6 +206,13 @@ def process_jsonl(raw, args):
             print(f"error: line {lineno}: invalid JSON: {exc}", file=sys.stderr)
             had_error = True
             continue
+        if query_tokens is not None:
+            try:
+                data = extract_query(data, query_tokens, args.query)
+            except QueryError as exc:
+                print(f"error: line {lineno}: {exc}", file=sys.stderr)
+                had_error = True
+                continue
         if not args.check:
             print(format_json(data, args))
     return 1 if had_error else 0
@@ -125,11 +225,19 @@ def main(argv=None):
         print("error: --indent must be >= 0", file=sys.stderr)
         return 2
 
+    query_tokens = None
+    if args.query is not None:
+        try:
+            query_tokens = parse_query(args.query)
+        except QueryError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
     raw = read_input(args.input)
 
     if args.jsonl:
         # An empty/blank-only stream is a valid stream with zero documents.
-        return process_jsonl(raw, args)
+        return process_jsonl(raw, args, query_tokens)
 
     if not raw.strip():
         print("error: invalid JSON: empty input", file=sys.stderr)
@@ -140,6 +248,13 @@ def main(argv=None):
     except json.JSONDecodeError as exc:
         print(f"error: invalid JSON: {exc}", file=sys.stderr)
         return 1
+
+    if query_tokens is not None:
+        try:
+            data = extract_query(data, query_tokens, args.query)
+        except QueryError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
     if args.check:
         return 0
