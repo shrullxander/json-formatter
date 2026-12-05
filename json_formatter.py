@@ -5,6 +5,7 @@ Usage:
     python json_formatter.py [FILE] [--minify] [--sort-keys] [--indent N] [--check]
     python json_formatter.py [FILE] --jsonl [--minify] [--sort-keys] [--indent N] [--check]
     python json_formatter.py [FILE] --query a.b[0]
+    python json_formatter.py --diff OLD.json NEW.json
 
 If FILE is omitted, JSON is read from stdin. Output goes to stdout.
 
@@ -18,8 +19,19 @@ JSON). PATH is a dot-separated key path with optional array indexes, e.g.
 key, an out-of-range index, or a lookup through the wrong type is an error
 (exit 1; in --jsonl mode the offending line is reported and the rest continue).
 
+With --diff OLD.json NEW.json, the two files are compared structurally
+and every difference is printed, one per line, as a path plus the values:
+
+    - $.removed: "gone"        (key only in the first file)
+    + $.added: "new"           (key only in the second file)
+    ~ $.a.b: 1 -> 2             (value changed)
+    ~ $.list[1]: "x" -> "y"    (array element changed)
+
+Exit code is 0 when the documents are identical (prints "identical"),
+1 when they differ (or the input is invalid), 2 on a usage error.
+
 Exit codes:
-    0  success (or valid JSON with --check)
+    0  success (or valid JSON with --check; identical documents with --diff)
     1  invalid JSON / unreadable input (in --jsonl mode: at least one line invalid)
     2  argument error (argparse default)
 """
@@ -80,6 +92,15 @@ def parse_args(argv=None):
         default=None,
         help="extract the value at key path PATH, e.g. a.b[0], a[1].b, "
              "users[0].name, or a plain key; output is still formatted JSON",
+    )
+    parser.add_argument(
+        "--diff",
+        nargs=2,
+        metavar=("OLD", "NEW"),
+        default=None,
+        help="compare two JSON files structurally and print every "
+             "difference (exit 0 if identical, 1 if different); "
+             "do not pass FILE as well",
     )
     return parser.parse_args(argv)
 
@@ -173,6 +194,58 @@ def extract_query(data, tokens, path):
     return current
 
 
+def _json_equal(old, new):
+    """JSON equality with type care: true != 1 (bool is not int here),
+    while 1 == 1.0 (both JSON numbers)."""
+    if isinstance(old, bool) or isinstance(new, bool):
+        return type(old) is type(new) and old == new
+    if isinstance(old, (int, float)) and isinstance(new, (int, float)):
+        return old == new
+    return type(old) is type(new) and old == new
+
+
+def _diff_value(value):
+    """One value rendered compactly for a diff line (truncated if long)."""
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    if len(text) > 120:
+        text = text[:117] + "..."
+    return text
+
+
+def diff_json(old, new, path="$"):
+    """Structural diff of two parsed JSON values.
+
+    Returns a list of lines: ``- <path>: <value>`` for keys/elements
+    only in *old*, ``+ <path>: <value>`` for ones only in *new*, and
+    ``~ <path>: <old> -> <new>`` for changed values. Equal values
+    produce no lines. Dicts recurse per key, lists per index.
+    """
+    diffs = []
+    if isinstance(old, dict) and isinstance(new, dict):
+        for key in old:
+            if key not in new:
+                diffs.append(f"- {path}.{key}: {_diff_value(old[key])}")
+        for key in new:
+            if key not in old:
+                diffs.append(f"+ {path}.{key}: {_diff_value(new[key])}")
+        for key in old:
+            if key in new:
+                diffs.extend(diff_json(old[key], new[key], f"{path}.{key}"))
+        return diffs
+    if isinstance(old, list) and isinstance(new, list):
+        shared = min(len(old), len(new))
+        for i in range(shared):
+            diffs.extend(diff_json(old[i], new[i], f"{path}[{i}]"))
+        for i in range(shared, len(old)):
+            diffs.append(f"- {path}[{i}]: {_diff_value(old[i])}")
+        for i in range(shared, len(new)):
+            diffs.append(f"+ {path}[{i}]: {_diff_value(new[i])}")
+        return diffs
+    if not _json_equal(old, new):
+        diffs.append(f"~ {path}: {_diff_value(old)} -> {_diff_value(new)}")
+    return diffs
+
+
 def format_json(data, args):
     """Serialize one parsed JSON value according to the formatting flags."""
     if args.minify:
@@ -206,6 +279,14 @@ def process_jsonl(raw, args, query_tokens=None):
             print(f"error: line {lineno}: invalid JSON: {exc}", file=sys.stderr)
             had_error = True
             continue
+        except RecursionError:
+            # A line nested past Python's recursion limit used to crash
+            # the whole run with a traceback; report it like any other
+            # invalid line and keep going.
+            print(f"error: line {lineno}: invalid JSON: document is nested "
+                  f"too deeply", file=sys.stderr)
+            had_error = True
+            continue
         if query_tokens is not None:
             try:
                 data = extract_query(data, query_tokens, args.query)
@@ -214,8 +295,48 @@ def process_jsonl(raw, args, query_tokens=None):
                 had_error = True
                 continue
         if not args.check:
-            print(format_json(data, args))
+            try:
+                print(format_json(data, args))
+            except RecursionError:
+                # json.loads accepted this line (the C scanner recurses
+                # less deeply than the pure-Python encoder), but
+                # serializing it back out blows the stack. Same clean
+                # error, same per-line handling, rest of the file continues.
+                print(f"error: line {lineno}: invalid JSON: document is "
+                      f"nested too deeply", file=sys.stderr)
+                had_error = True
+                continue
     return 1 if had_error else 0
+
+
+def run_diff(old_path, new_path):
+    """Compare two JSON files; print differences, exit 0 if identical.
+
+    Diff lines go to stdout, the summary count to stderr; unreadable or
+    invalid files are a clean exit 1 like any other bad input.
+    """
+    docs = []
+    for label, path in (("first", old_path), ("second", new_path)):
+        raw = read_input(path)
+        try:
+            docs.append(json.loads(raw))
+        except json.JSONDecodeError as exc:
+            print(f"error: {label} file {path}: invalid JSON: {exc}",
+                  file=sys.stderr)
+            return 1
+        except RecursionError:
+            print(f"error: {label} file {path}: invalid JSON: document is "
+                  f"nested too deeply", file=sys.stderr)
+            return 1
+    diffs = diff_json(docs[0], docs[1])
+    if not diffs:
+        print("identical")
+        return 0
+    for line in diffs:
+        print(line)
+    n = len(diffs)
+    print(f"# {n} difference{'s' if n != 1 else ''}", file=sys.stderr)
+    return 1
 
 
 def main(argv=None):
@@ -233,6 +354,13 @@ def main(argv=None):
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+    if args.diff is not None:
+        if args.input is not None:
+            print("error: --diff takes two files; do not also pass FILE",
+                  file=sys.stderr)
+            return 2
+        return run_diff(args.diff[0], args.diff[1])
+
     raw = read_input(args.input)
 
     if args.jsonl:
@@ -248,6 +376,13 @@ def main(argv=None):
     except json.JSONDecodeError as exc:
         print(f"error: invalid JSON: {exc}", file=sys.stderr)
         return 1
+    except RecursionError:
+        # A document nested past Python's recursion limit used to crash
+        # with an uncaught RecursionError traceback; it is invalid input
+        # for this tool, so report it cleanly like any other bad JSON.
+        print("error: invalid JSON: document is nested too deeply",
+              file=sys.stderr)
+        return 1
 
     if query_tokens is not None:
         try:
@@ -259,7 +394,15 @@ def main(argv=None):
     if args.check:
         return 0
 
-    print(format_json(data, args))
+    try:
+        print(format_json(data, args))
+    except RecursionError:
+        # json.loads accepted this document (the C scanner recurses less
+        # deeply than the pure-Python encoder), but serializing it back
+        # out blows the stack. Same clean error as a too-deep parse.
+        print("error: invalid JSON: document is nested too deeply",
+              file=sys.stderr)
+        return 1
     return 0
 
 

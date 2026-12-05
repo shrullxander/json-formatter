@@ -47,6 +47,13 @@ echo '{"a": 1}' | python json_formatter.py --query a
 # 1
 echo '{"a": {"b": 2}}' | python json_formatter.py --query a.b --minify
 # 2
+
+# Compare two JSON files structurally
+python json_formatter.py --diff old.json new.json
+# - $.removed: "gone"
+# + $.added: "new"
+# ~ $.a.b: 1 -> 2
+# (exit 0 if identical — prints "identical" — else 1)
 ```
 
 ## JSON Lines mode (`--jsonl`)
@@ -104,13 +111,31 @@ With `--check`, `--query` also validates that the path resolves: exit 0
 only if the JSON is valid *and* the path exists. Keys containing `.`, `[`,
 or `]` cannot be addressed by a path.
 
+## Comparing two files (`--diff`)
+
+`--diff OLD.json NEW.json` compares two JSON files structurally and prints
+every difference, one per line:
+
+| Prefix | Meaning |
+|--------|---------|
+| `- $.key: value` | key/element only in the first file |
+| `+ $.key: value` | key/element only in the second file |
+| `~ $.path: old -> new` | value changed (objects recurse per key, arrays per index) |
+
+Exit code is 0 when the documents are identical (prints `identical`), 1
+when they differ — the summary count (`# 3 differences`) goes to stderr.
+`true` vs `1` counts as a change (different JSON types), while `1` vs
+`1.0` does not (both JSON numbers). Long values are truncated in the
+output. `--diff` takes exactly two files; do not pass a positional FILE
+as well.
+
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
-| 0 | Success (or valid JSON with `--check`) |
-| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve |
-| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path) |
+| 0 | Success (or valid JSON with `--check`; identical documents with `--diff`) |
+| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve; also documents that differ with `--diff` |
+| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE) |
 
 Invalid JSON produces a clean one-line error on stderr, e.g.:
 
