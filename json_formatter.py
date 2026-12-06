@@ -5,6 +5,7 @@ Usage:
     python json_formatter.py [FILE] [--minify] [--sort-keys] [--indent N] [--check]
     python json_formatter.py [FILE] --jsonl [--minify] [--sort-keys] [--indent N] [--check]
     python json_formatter.py [FILE] --query a.b[0]
+    python json_formatter.py [FILE] --dup-keys
     python json_formatter.py --diff OLD.json NEW.json
 
 If FILE is omitted, JSON is read from stdin. Output goes to stdout.
@@ -18,6 +19,11 @@ JSON). PATH is a dot-separated key path with optional array indexes, e.g.
 "a.b[0]", "a[1].b", "users[0].name", or a plain key such as "name". A missing
 key, an out-of-range index, or a lookup through the wrong type is an error
 (exit 1; in --jsonl mode the offending line is reported and the rest continue).
+
+With --dup-keys, duplicate object keys are reported as warnings on
+stderr (``warning: duplicate key "a" at $.obj (kept last value)``) —
+otherwise they are silently collapsed, as usual. Warnings never
+change the exit code; the output still keeps the last value.
 
 With --diff OLD.json NEW.json, the two files are compared structurally
 and every difference is printed, one per line, as a path plus the values:
@@ -102,6 +108,13 @@ def parse_args(argv=None):
              "difference (exit 0 if identical, 1 if different); "
              "do not pass FILE as well",
     )
+    parser.add_argument(
+        "--dup-keys",
+        action="store_true",
+        help="warn on stderr about duplicate object keys (the last "
+             "value wins, as usual); warnings only, the exit code is "
+             "unchanged; also applies in --jsonl and --diff modes",
+    )
     return parser.parse_args(argv)
 
 
@@ -124,6 +137,62 @@ def read_input(path):
 
 class QueryError(ValueError):
     """A --query path is malformed or does not resolve against a document."""
+
+
+class _DupKeyDict(dict):
+    """A dict that remembers which keys appeared more than once.
+
+    Used as the ``object_pairs_hook`` for --dup-keys: ``json.loads``
+    keeps the last value for a duplicate key (as usual), but the
+    earlier occurrences are recorded here so they can be reported
+    instead of silently dropped.
+    """
+
+    def __init__(self, pairs):
+        super().__init__()
+        self.duplicates: list[str] = []
+        for key, value in pairs:
+            if key in self:
+                self.duplicates.append(key)
+            dict.__setitem__(self, key, value)
+
+
+def _object_pairs_hook(pairs):
+    return _DupKeyDict(pairs)
+
+
+def collect_dup_warnings(data, path="$"):
+    """Walk parsed JSON and list duplicate-key warnings as strings.
+
+    Each warning names the JSON path of the object holding the
+    duplicate and the key, e.g. ``duplicate key "a" at $.obj (kept
+    last value)``.
+    """
+    warnings: list[str] = []
+    if isinstance(data, _DupKeyDict):
+        for key in data.duplicates:
+            warnings.append(
+                f"duplicate key {key!r} at {path} (kept last value)")
+        for key, value in data.items():
+            warnings.extend(collect_dup_warnings(value, f"{path}.{key}"))
+    elif isinstance(data, list):
+        for i, value in enumerate(data):
+            warnings.extend(collect_dup_warnings(value, f"{path}[{i}]"))
+    return warnings
+
+
+def parse_json(raw, *, dup_keys=False):
+    """Parse *raw* JSON; returns ``(data, dup_warnings)``.
+
+    With ``dup_keys=True`` the parser records duplicate object keys
+    and returns one warning string per duplicate (an empty list
+    otherwise). ``JSONDecodeError`` / ``RecursionError`` propagate to
+    the caller, which reports them like any other invalid input.
+    """
+    if dup_keys:
+        data = json.loads(raw, object_pairs_hook=_object_pairs_hook)
+        return data, collect_dup_warnings(data)
+    return json.loads(raw), []
 
 
 def parse_query(path):
@@ -274,7 +343,7 @@ def process_jsonl(raw, args, query_tokens=None):
         if not line.strip():
             continue
         try:
-            data = json.loads(line)
+            data, dup_warnings = parse_json(line, dup_keys=args.dup_keys)
         except json.JSONDecodeError as exc:
             print(f"error: line {lineno}: invalid JSON: {exc}", file=sys.stderr)
             had_error = True
@@ -287,6 +356,8 @@ def process_jsonl(raw, args, query_tokens=None):
                   f"too deeply", file=sys.stderr)
             had_error = True
             continue
+        for warning in dup_warnings:
+            print(f"warning: line {lineno}: {warning}", file=sys.stderr)
         if query_tokens is not None:
             try:
                 data = extract_query(data, query_tokens, args.query)
@@ -309,7 +380,7 @@ def process_jsonl(raw, args, query_tokens=None):
     return 1 if had_error else 0
 
 
-def run_diff(old_path, new_path):
+def run_diff(old_path, new_path, dup_keys=False):
     """Compare two JSON files; print differences, exit 0 if identical.
 
     Diff lines go to stdout, the summary count to stderr; unreadable or
@@ -319,7 +390,7 @@ def run_diff(old_path, new_path):
     for label, path in (("first", old_path), ("second", new_path)):
         raw = read_input(path)
         try:
-            docs.append(json.loads(raw))
+            data, dup_warnings = parse_json(raw, dup_keys=dup_keys)
         except json.JSONDecodeError as exc:
             print(f"error: {label} file {path}: invalid JSON: {exc}",
                   file=sys.stderr)
@@ -328,6 +399,9 @@ def run_diff(old_path, new_path):
             print(f"error: {label} file {path}: invalid JSON: document is "
                   f"nested too deeply", file=sys.stderr)
             return 1
+        for warning in dup_warnings:
+            print(f"warning: {label} file: {warning}", file=sys.stderr)
+        docs.append(data)
     diffs = diff_json(docs[0], docs[1])
     if not diffs:
         print("identical")
@@ -359,7 +433,29 @@ def main(argv=None):
             print("error: --diff takes two files; do not also pass FILE",
                   file=sys.stderr)
             return 2
-        return run_diff(args.diff[0], args.diff[1])
+        # The formatting/query flags only apply to a single document;
+        # with --diff they used to be silently ignored, so a typo'd
+        # `--diff a b --query x` quietly diffed without extracting
+        # anything. Reject the combination instead.
+        conflicts = []
+        if args.query is not None:
+            conflicts.append("--query")
+        if args.jsonl:
+            conflicts.append("--jsonl")
+        if args.check:
+            conflicts.append("--check")
+        if args.minify:
+            conflicts.append("--minify")
+        if args.sort_keys:
+            conflicts.append("--sort-keys")
+        if args.indent != 2:
+            conflicts.append("--indent")
+        if conflicts:
+            print(f"error: --diff cannot be combined with "
+                  f"{', '.join(conflicts)} (they only apply when "
+                  f"formatting a single document)", file=sys.stderr)
+            return 2
+        return run_diff(args.diff[0], args.diff[1], dup_keys=args.dup_keys)
 
     raw = read_input(args.input)
 
@@ -372,7 +468,7 @@ def main(argv=None):
         return 1
 
     try:
-        data = json.loads(raw)
+        data, dup_warnings = parse_json(raw, dup_keys=args.dup_keys)
     except json.JSONDecodeError as exc:
         print(f"error: invalid JSON: {exc}", file=sys.stderr)
         return 1
@@ -383,6 +479,9 @@ def main(argv=None):
         print("error: invalid JSON: document is nested too deeply",
               file=sys.stderr)
         return 1
+
+    for warning in dup_warnings:
+        print(f"warning: {warning}", file=sys.stderr)
 
     if query_tokens is not None:
         try:

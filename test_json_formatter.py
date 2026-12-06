@@ -204,5 +204,76 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(json.loads(out), json.loads(doc))
 
 
+class TestDupKeys(unittest.TestCase):
+    """--dup-keys warning mode (v1.4.0)."""
+
+    def test_warnings_name_path_and_key(self):
+        data, warnings = jf.parse_json(
+            '{"a": {"x": 1, "x": 2}, "b": 1, "b": 2}',
+            dup_keys=True)
+        self.assertEqual(data, {"a": {"x": 2}, "b": 2})  # last wins
+        self.assertIn('duplicate key \'x\' at $.a (kept last value)',
+                      warnings)
+        self.assertIn('duplicate key \'b\' at $ (kept last value)',
+                      warnings)
+
+    def test_no_duplicates_no_warnings(self):
+        _, warnings = jf.parse_json('{"a": {"b": [1, 2]}}',
+                                    dup_keys=True)
+        self.assertEqual(warnings, [])
+
+    def test_flag_off_is_silent(self):
+        code, out, err = run_cli("--dup-keys", stdin='{"a": 1, "a": 2}')
+        self.assertEqual(code, 0)
+        self.assertIn('duplicate key \'a\' at $', err)
+        self.assertEqual(json.loads(out), {"a": 2})
+        code, _, err = run_cli(stdin='{"a": 1, "a": 2}')
+        self.assertEqual(code, 0)
+        self.assertNotIn("duplicate key", err)
+
+    def test_warnings_do_not_change_exit_code(self):
+        code, _, err = run_cli("--dup-keys", "--check",
+                               stdin='{"a": 1, "a": 2}')
+        self.assertEqual(code, 0)
+        self.assertIn("duplicate key", err)
+
+    def test_jsonl_warnings_carry_line_numbers(self):
+        code, out, err = run_cli(
+            "--jsonl", "--dup-keys", "--minify",
+            stdin='{"a": 1}\n{"b": 1, "b": 2}\n{"c": 3}\n')
+        self.assertEqual(code, 0)
+        self.assertIn("warning: line 2: duplicate key 'b' at $", err)
+        self.assertEqual(len(out.strip().splitlines()), 3)
+
+    def test_diff_warnings_name_the_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "old.json"
+            new = Path(d) / "new.json"
+            old.write_text('{"a": 1, "a": 2}', encoding="utf-8")
+            new.write_text('{"a": 2}', encoding="utf-8")
+            code, out, err = run_cli("--diff", str(old), str(new),
+                                     "--dup-keys")
+        self.assertEqual(code, 0)  # identical after collapse
+        self.assertIn("identical", out)
+        self.assertIn("warning: first file: duplicate key 'a' at $", err)
+
+
+class TestDiffConflicts(unittest.TestCase):
+    """--diff used to silently ignore the single-document flags."""
+
+    def test_diff_rejects_formatting_flags(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "old.json"
+            new = Path(d) / "new.json"
+            old.write_text('{"a": 1}', encoding="utf-8")
+            new.write_text('{"a": 1}', encoding="utf-8")
+            for extra in (["--query", "a"], ["--jsonl"], ["--check"],
+                          ["--minify"], ["--sort-keys"], ["--indent", "4"]):
+                code, _, err = run_cli("--diff", str(old), str(new),
+                                       *extra)
+                self.assertEqual(code, 2, msg=extra)
+                self.assertIn("--diff cannot be combined with", err)
+
+
 if __name__ == "__main__":
     unittest.main()

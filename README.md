@@ -54,6 +54,11 @@ python json_formatter.py --diff old.json new.json
 # + $.added: "new"
 # ~ $.a.b: 1 -> 2
 # (exit 0 if identical — prints "identical" — else 1)
+
+# Warn about duplicate object keys instead of silently collapsing them
+echo '{"a": 1, "a": 2}' | python json_formatter.py --dup-keys
+# warning: duplicate key 'a' at $ (kept last value)
+# { "a": 2 }
 ```
 
 ## JSON Lines mode (`--jsonl`)
@@ -127,7 +132,26 @@ when they differ — the summary count (`# 3 differences`) goes to stderr.
 `true` vs `1` counts as a change (different JSON types), while `1` vs
 `1.0` does not (both JSON numbers). Long values are truncated in the
 output. `--diff` takes exactly two files; do not pass a positional FILE
-as well.
+as well. `--diff` cannot be combined with `--query`, `--jsonl`,
+`--check`, `--minify`, `--sort-keys`, or a non-default `--indent` — those
+flags only apply when formatting a single document, and combining them
+used to silently ignore the flag. `--dup-keys` does combine with
+`--diff`: duplicate keys in either file are warned about (naming the
+file) before the comparison runs.
+
+## Duplicate keys (`--dup-keys`)
+
+By default duplicate object keys are silently collapsed — only the last
+value is kept, like Python's `json` module. With `--dup-keys`, every
+duplicate is reported on stderr with its JSON path:
+
+```
+warning: duplicate key 'a' at $.obj (kept last value)
+```
+
+The output is unchanged (last value still wins) and the exit code is
+unchanged — warnings only. It also works in `--jsonl` mode (each warning
+carries its line number) and with `--diff` (each warning names the file).
 
 ## Exit codes
 
@@ -135,7 +159,7 @@ as well.
 |------|---------|
 | 0 | Success (or valid JSON with `--check`; identical documents with `--diff`) |
 | 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve; also documents that differ with `--diff` |
-| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE) |
+| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE, `--diff` combined with `--query`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`) |
 
 Invalid JSON produces a clean one-line error on stderr, e.g.:
 
@@ -148,6 +172,6 @@ error: invalid JSON: Expecting property name enclosed in double quotes: line 1 c
 - **Single JSON value only in normal mode.** Input must be one complete JSON document; use `--jsonl` for newline-delimited JSON (one document per line).
 - **No comments or trailing commas.** Strict JSON only — JSONC/JSON5 input is rejected.
 - **Whole document in memory.** The entire input is read and parsed at once, so very large files (multiple GB) may use a lot of RAM.
-- **Duplicate keys are silently collapsed.** Like Python's `json` module, if an object contains the same key twice, only the last value is kept.
+- **Duplicate keys are silently collapsed by default.** Like Python's `json` module, if an object contains the same key twice, only the last value is kept. Pass `--dup-keys` to get a warning per duplicate instead.
 - **Numbers are parsed as Python `int`/`float`.** Extremely large integers keep full precision, but very precise decimals may lose precision when re-serialized as floats.
 - **No in-place editing.** Output always goes to stdout; use shell redirection (`> out.json`) to save it.
