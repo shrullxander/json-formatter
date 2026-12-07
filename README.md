@@ -59,7 +59,35 @@ python json_formatter.py --diff old.json new.json
 echo '{"a": 1, "a": 2}' | python json_formatter.py --dup-keys
 # warning: duplicate key 'a' at $ (kept last value)
 # { "a": 2 }
+
+# Rewrite the file in place with the formatted output (needs a FILE,
+# not stdin; cannot combine with --check, --query, or --diff)
+python json_formatter.py data.json --in-place
+python json_formatter.py data.jsonl --jsonl --in-place
+# (in --jsonl mode the file is only rewritten when every line is valid;
+# a bad line leaves the file untouched)
 ```
+
+## In-place editing (`--in-place`)
+
+`--in-place` rewrites the input file with the formatted output instead of
+printing it, so `data.json --in-place` is the one-step version of
+`data.json > data.json.tmp && mv data.json.tmp data.json`. The rewrite is
+atomic — a temp file in the same directory is renamed over the original —
+and the file's permissions are kept. All the formatting flags
+(`--minify`, `--sort-keys`, `--indent`) apply to the rewritten file.
+
+- It needs a **FILE**: reading from stdin has nothing to write back to.
+- It cannot be combined with `--check` (which prints nothing),
+  `--query` (which would replace the file with the extracted value), or
+  `--diff` (which compares two files).
+- In `--jsonl` mode the file is only rewritten when **every** line is
+  valid; a single bad line leaves the file untouched and exits 1.
+
+Strict JSON: `NaN`, `Infinity`, and `-Infinity` are rejected as invalid
+input — Python's `json` module accepts them by default, but they are not
+valid JSON, so `--check` used to pass a document no other JSON parser
+would accept.
 
 ## JSON Lines mode (`--jsonl`)
 

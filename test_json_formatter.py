@@ -5,6 +5,7 @@ Run:  python3 -m unittest test_json_formatter -v
 """
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -268,11 +269,114 @@ class TestDiffConflicts(unittest.TestCase):
             old.write_text('{"a": 1}', encoding="utf-8")
             new.write_text('{"a": 1}', encoding="utf-8")
             for extra in (["--query", "a"], ["--jsonl"], ["--check"],
-                          ["--minify"], ["--sort-keys"], ["--indent", "4"]):
+                          ["--minify"], ["--sort-keys"], ["--indent", "4"],
+                          ["--in-place"]):
                 code, _, err = run_cli("--diff", str(old), str(new),
                                        *extra)
                 self.assertEqual(code, 2, msg=extra)
                 self.assertIn("--diff cannot be combined with", err)
+
+
+class TestInPlace(unittest.TestCase):
+    """--in-place (v1.5.0): rewrite the input file with formatted output."""
+
+    def test_pretty_prints_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "data.json"
+            p.write_text('{"b":1,"a":{"x":2,"y":[3,4]}}', encoding="utf-8")
+            code, out, err = run_cli(str(p), "--in-place")
+            self.assertEqual(code, 0)
+            self.assertEqual(out, "")
+            self.assertEqual(p.read_text(encoding="utf-8"),
+                             '{\n  "b": 1,\n  "a": {\n    "x": 2,\n'
+                             '    "y": [\n      3,\n      4\n    ]\n  }\n}\n')
+
+    def test_keeps_permissions(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "data.json"
+            p.write_text('{"a": 1}', encoding="utf-8")
+            os.chmod(p, 0o640)
+            code, _, _ = run_cli(str(p), "--in-place")
+            self.assertEqual(code, 0)
+            self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o640")
+
+    def test_jsonl_rewrites_every_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "lines.jsonl"
+            p.write_text('{"b":1}\n{"a":2}\n', encoding="utf-8")
+            code, out, _ = run_cli(str(p), "--jsonl", "--in-place")
+            self.assertEqual(code, 0)
+            self.assertEqual(out, "")
+            self.assertEqual(p.read_text(encoding="utf-8"),
+                             '{\n  "b": 1\n}\n{\n  "a": 2\n}\n')
+
+    def test_jsonl_bad_line_leaves_file_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "lines.jsonl"
+            original = '{"b":1}\nnot json\n{"a":2}\n'
+            p.write_text(original, encoding="utf-8")
+            code, _, err = run_cli(str(p), "--jsonl", "--in-place")
+            self.assertEqual(code, 1)
+            self.assertIn("line 2", err)
+            self.assertEqual(p.read_text(encoding="utf-8"), original)
+
+    def test_invalid_json_leaves_file_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "bad.json"
+            p.write_text('{"a": }', encoding="utf-8")
+            code, _, err = run_cli(str(p), "--in-place")
+            self.assertEqual(code, 1)
+            self.assertIn("invalid JSON", err)
+            self.assertEqual(p.read_text(encoding="utf-8"), '{"a": }')
+
+    def test_rejected_with_stdin_check_and_query(self):
+        code, _, err = run_cli("--in-place", stdin='{"a": 1}')
+        self.assertEqual(code, 2)
+        self.assertIn("--in-place needs a FILE", err)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "data.json"
+            p.write_text('{"a": 1}', encoding="utf-8")
+            for extra in (["--check"], ["--query", "a"]):
+                code, _, err = run_cli(str(p), "--in-place", *extra)
+                self.assertEqual(code, 2, msg=extra)
+                self.assertIn("--in-place cannot be combined with", err)
+            self.assertEqual(p.read_text(encoding="utf-8"), '{"a": 1}')
+
+
+class TestStrictConstants(unittest.TestCase):
+    """NaN/Infinity/-Infinity are not valid JSON (v1.5.0 fix): they
+    used to pass --check and be re-emitted verbatim."""
+
+    def test_check_rejects_constants(self):
+        for bad in ('{"a": NaN}', '{"a": Infinity}',
+                    '{"a": -Infinity}', '[NaN]'):
+            code, out, err = run_cli("--check", stdin=bad)
+            self.assertEqual(code, 1, msg=bad)
+            self.assertIn("invalid JSON", err)
+            self.assertEqual(out, "")
+
+    def test_valid_numbers_still_pass(self):
+        for good in ('{"a": 1e3}', '{"a": 1.5}', '{"a": -0.001}',
+                     '{"a": "NaN"}'):
+            code, _, _ = run_cli("--check", stdin=good)
+            self.assertEqual(code, 0, msg=good)
+
+    def test_jsonl_line_with_nan_reported_per_line(self):
+        code, out, err = run_cli("--jsonl", stdin='{"a": 1}\n{"b": NaN}\n')
+        self.assertEqual(code, 1)
+        self.assertIn('{\n  "a": 1\n}', out)
+        self.assertIn("line 2", err)
+        self.assertIn("invalid JSON", err)
+
+    def test_diff_rejects_constants(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "old.json"
+            new = Path(d) / "new.json"
+            old.write_text('{"a": NaN}', encoding="utf-8")
+            new.write_text('{"a": 1}', encoding="utf-8")
+            code, _, err = run_cli("--diff", str(old), str(new))
+            self.assertEqual(code, 1)
+            self.assertIn("invalid JSON", err)
 
 
 if __name__ == "__main__":

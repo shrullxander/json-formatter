@@ -6,9 +6,22 @@ Usage:
     python json_formatter.py [FILE] --jsonl [--minify] [--sort-keys] [--indent N] [--check]
     python json_formatter.py [FILE] --query a.b[0]
     python json_formatter.py [FILE] --dup-keys
+    python json_formatter.py FILE --in-place
     python json_formatter.py --diff OLD.json NEW.json
 
 If FILE is omitted, JSON is read from stdin. Output goes to stdout.
+
+With --in-place, the input FILE is rewritten with the formatted
+output (atomically: a temp file in the same directory, then renamed
+over the original, keeping its permissions). It needs a FILE, not
+stdin, and cannot be combined with --check, --query, or --diff. In
+--jsonl mode the file is only rewritten when every line is valid; a
+bad line leaves the file untouched and exits 1.
+
+Strict JSON: NaN, Infinity, and -Infinity are rejected as invalid
+input. Python's json module accepts them by default, but they are not
+valid JSON, and a validator that passes them (or re-emits them) is
+lying about the document.
 
 With --jsonl, input is JSON Lines: one JSON document per line. Blank lines
 are skipped; a line that fails to parse is reported on stderr with its line
@@ -44,8 +57,10 @@ Exit codes:
 
 import argparse
 import json
+import os
 import signal
 import sys
+import tempfile
 
 # Die quietly with SIGPIPE (exit 141) when downstream closes the pipe,
 # like a normal Unix tool, instead of a BrokenPipeError traceback.
@@ -115,6 +130,13 @@ def parse_args(argv=None):
              "value wins, as usual); warnings only, the exit code is "
              "unchanged; also applies in --jsonl and --diff modes",
     )
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="rewrite the input FILE with the formatted output instead "
+             "of printing it (needs a FILE, not stdin; cannot be "
+             "combined with --check, --query, or --diff)",
+    )
     return parser.parse_args(argv)
 
 
@@ -181,6 +203,18 @@ def collect_dup_warnings(data, path="$"):
     return warnings
 
 
+def _reject_constant(name):
+    """Reject NaN/Infinity/-Infinity as invalid JSON.
+
+    ``json.loads`` accepts these by default, but they are not valid
+    JSON. Raising JSONDecodeError here makes every parse path
+    (single document, --jsonl lines, --diff files) report them like
+    any other invalid input instead of passing or re-emitting them.
+    """
+    raise json.JSONDecodeError(
+        f"invalid constant {name!r}: not valid JSON", name, 0)
+
+
 def parse_json(raw, *, dup_keys=False):
     """Parse *raw* JSON; returns ``(data, dup_warnings)``.
 
@@ -190,9 +224,10 @@ def parse_json(raw, *, dup_keys=False):
     the caller, which reports them like any other invalid input.
     """
     if dup_keys:
-        data = json.loads(raw, object_pairs_hook=_object_pairs_hook)
+        data = json.loads(raw, object_pairs_hook=_object_pairs_hook,
+                          parse_constant=_reject_constant)
         return data, collect_dup_warnings(data)
-    return json.loads(raw), []
+    return json.loads(raw, parse_constant=_reject_constant), []
 
 
 def parse_query(path):
@@ -324,7 +359,7 @@ def format_json(data, args):
                       indent=args.indent)
 
 
-def process_jsonl(raw, args, query_tokens=None):
+def process_jsonl(raw, args, query_tokens=None, out_lines=None):
     """Process JSON Lines input.
 
     Blank lines are skipped. Each non-blank line is parsed on its own;
@@ -332,6 +367,10 @@ def process_jsonl(raw, args, query_tokens=None):
     stop the rest of the file. With --query, a line whose document does
     not resolve the path is reported the same way. Returns 0 if every
     line was valid, else 1.
+
+    Formatted lines are printed to stdout, unless *out_lines* is given
+    (the --in-place path): then they are collected there instead, so
+    the caller can write the file only when the whole stream was valid.
 
     Lines are split on '\\n' only. str.splitlines() would also split on
     U+2028/U+2029 and other Unicode line boundaries, which are legal
@@ -367,7 +406,7 @@ def process_jsonl(raw, args, query_tokens=None):
                 continue
         if not args.check:
             try:
-                print(format_json(data, args))
+                text = format_json(data, args)
             except RecursionError:
                 # json.loads accepted this line (the C scanner recurses
                 # less deeply than the pure-Python encoder), but
@@ -377,6 +416,10 @@ def process_jsonl(raw, args, query_tokens=None):
                       f"nested too deeply", file=sys.stderr)
                 had_error = True
                 continue
+            if out_lines is not None:
+                out_lines.append(text)
+            else:
+                print(text)
     return 1 if had_error else 0
 
 
@@ -411,6 +454,37 @@ def run_diff(old_path, new_path, dup_keys=False):
     n = len(diffs)
     print(f"# {n} difference{'s' if n != 1 else ''}", file=sys.stderr)
     return 1
+
+
+def _write_in_place(path, text):
+    """Atomically replace *path* with *text* (--in-place).
+
+    Writes a temp file in the same directory, copies the original
+    file's permissions onto it, then renames it over the original, so
+    a crash mid-write never leaves a half-written file behind. A
+    failure is a clean exit 1 like any other unreadable input; the
+    original file is left untouched.
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        mode = None
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp_path = tempfile.mkstemp(prefix=".json-formatter-",
+                                    dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        print(f"error: cannot write {path}: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def main(argv=None):
@@ -450,6 +524,8 @@ def main(argv=None):
             conflicts.append("--sort-keys")
         if args.indent != 2:
             conflicts.append("--indent")
+        if args.in_place:
+            conflicts.append("--in-place")
         if conflicts:
             print(f"error: --diff cannot be combined with "
                   f"{', '.join(conflicts)} (they only apply when "
@@ -457,10 +533,37 @@ def main(argv=None):
             return 2
         return run_diff(args.diff[0], args.diff[1], dup_keys=args.dup_keys)
 
+    if args.in_place:
+        # Rewriting only makes sense for a file; --check validates
+        # without output and --query extracts a sub-value, so neither
+        # combines with replacing the file.
+        if args.input is None:
+            print("error: --in-place needs a FILE (input is stdin)",
+                  file=sys.stderr)
+            return 2
+        if args.check:
+            print("error: --in-place cannot be combined with --check "
+                  "(--check prints nothing to write back)", file=sys.stderr)
+            return 2
+        if args.query is not None:
+            print("error: --in-place cannot be combined with --query "
+                  "(it would replace the file with the extracted value)",
+                  file=sys.stderr)
+            return 2
+
     raw = read_input(args.input)
 
     if args.jsonl:
         # An empty/blank-only stream is a valid stream with zero documents.
+        if args.in_place:
+            out_lines: list[str] = []
+            code = process_jsonl(raw, args, query_tokens, out_lines)
+            if code == 0:
+                # Only rewrite when every line was valid; a bad line
+                # leaves the file untouched rather than half-rewritten.
+                _write_in_place(args.input,
+                                "".join(line + "\n" for line in out_lines))
+            return code
         return process_jsonl(raw, args, query_tokens)
 
     if not raw.strip():
@@ -494,7 +597,7 @@ def main(argv=None):
         return 0
 
     try:
-        print(format_json(data, args))
+        text = format_json(data, args)
     except RecursionError:
         # json.loads accepted this document (the C scanner recurses less
         # deeply than the pure-Python encoder), but serializing it back
@@ -502,6 +605,10 @@ def main(argv=None):
         print("error: invalid JSON: document is nested too deeply",
               file=sys.stderr)
         return 1
+    if args.in_place:
+        _write_in_place(args.input, text + "\n")
+    else:
+        print(text)
     return 0
 
 
