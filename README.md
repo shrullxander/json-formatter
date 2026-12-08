@@ -60,6 +60,20 @@ echo '{"a": 1, "a": 2}' | python json_formatter.py --dup-keys
 # warning: duplicate key 'a' at $ (kept last value)
 # { "a": 2 }
 
+# Print a summary of the document instead of the formatted JSON
+echo '{"a": {"b": [1, "x", true, null]}, "c": 2}' | python json_formatter.py --stats
+# {
+#   "top_level_type": "object",
+#   "key_count": 3,
+#   "max_depth": 3,
+#   "value_types": {"object": 2, "array": 1, "string": 1,
+#                   "number": 2, "boolean": 1, "null": 1},
+#   "size_bytes": 43
+# }
+printf '{"a": 1}\n[1, 2]\n' | python json_formatter.py --jsonl --stats
+# {"top_level_type":"object","key_count":1,"max_depth":1,...,"size_bytes":8}
+# {"top_level_type":"array","key_count":0,"max_depth":1,...,"size_bytes":6}
+
 # Rewrite the file in place with the formatted output (needs a FILE,
 # not stdin; cannot combine with --check, --query, or --diff)
 python json_formatter.py data.json --in-place
@@ -137,8 +151,13 @@ the remaining lines still process):
 - **Index out of range:** `error: --query 'a[5]': index [5] out of range (array length 2)`
 - **Wrong type:** `error: --query 'a.b': cannot get key 'b' from list (expected object)`,
   or `cannot index [0] into dict (expected array)`
-- **Malformed path** (empty path, `a..b`, `.a`, `a.`, `a[`, `a[x]`, `a[-1]`):
+- **Malformed path** (empty path, `a..b`, `.a`, `a.`, `a[`, `a[x]`, `a[-1]`,
+  `a[0]b`, `a.[0]`, `a]b`):
   exit code 2, e.g. `error: invalid --query path 'a..b': unexpected '.'`
+
+  (v1.6.0 fix: `a[0]b`, `a.[0]`, and `a]b` used to be silently accepted —
+  a key right after an index, or an index right after a dot, is not a
+  valid path, and a key may not contain `]`.)
 
 With `--check`, `--query` also validates that the path resolves: exit 0
 only if the JSON is valid *and* the path exists. Keys containing `.`, `[`,
@@ -181,6 +200,29 @@ The output is unchanged (last value still wins) and the exit code is
 unchanged — warnings only. It also works in `--jsonl` mode (each warning
 carries its line number) and with `--diff` (each warning names the file).
 
+## Document summary (`--stats`)
+
+`--stats` prints a summary of the document as JSON instead of the
+formatted output:
+
+| Field | Meaning |
+|-------|---------|
+| `top_level_type` | `object`, `array`, `string`, `number`, `boolean`, or `null` |
+| `key_count` | total number of object keys at every depth |
+| `max_depth` | 0 for a scalar top-level value, 1 for a flat/empty container, +1 per nesting level |
+| `value_types` | count of every value node by JSON type (containers included) |
+| `size_bytes` | byte length of the raw input (UTF-8) |
+
+The summary respects `--indent` and `--sort-keys` (`--stats --minify`
+prints it on one line). In `--jsonl` mode one compact summary line is
+printed per document, so the output stays line-delimited; a bad line is
+still reported with its line number and exits 1. With `--query` the
+summary describes the extracted value, and `size_bytes` is the byte
+length of that value serialized as compact JSON.
+
+`--stats` cannot be combined with `--check`, `--diff`, or `--in-place`
+(exit 2); invalid input still exits 1 with no output.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -202,4 +244,5 @@ error: invalid JSON: Expecting property name enclosed in double quotes: line 1 c
 - **Whole document in memory.** The entire input is read and parsed at once, so very large files (multiple GB) may use a lot of RAM.
 - **Duplicate keys are silently collapsed by default.** Like Python's `json` module, if an object contains the same key twice, only the last value is kept. Pass `--dup-keys` to get a warning per duplicate instead.
 - **Numbers are parsed as Python `int`/`float`.** Extremely large integers keep full precision, but very precise decimals may lose precision when re-serialized as floats.
-- **No in-place editing.** Output always goes to stdout; use shell redirection (`> out.json`) to save it.
+- **Output goes to stdout by default.** Use shell redirection
+  (`> out.json`) to save it, or `--in-place` to rewrite the input file.

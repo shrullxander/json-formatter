@@ -379,5 +379,143 @@ class TestStrictConstants(unittest.TestCase):
             self.assertIn("invalid JSON", err)
 
 
+class TestStats(unittest.TestCase):
+    """--stats summary mode (v1.6.0)."""
+
+    def test_unit_nested_document(self):
+        stats = jf.compute_stats(
+            {"a": {"b": [1, "x", True, None]}, "c": 2}, 42)
+        self.assertEqual(stats["top_level_type"], "object")
+        self.assertEqual(stats["key_count"], 3)
+        self.assertEqual(stats["max_depth"], 3)
+        self.assertEqual(stats["value_types"],
+                         {"object": 2, "array": 1, "string": 1,
+                          "number": 2, "boolean": 1, "null": 1})
+        self.assertEqual(stats["size_bytes"], 42)
+
+    def test_unit_scalar_and_empty_containers(self):
+        self.assertEqual(
+            jf.compute_stats(7, 1)["top_level_type"], "number")
+        self.assertEqual(jf.compute_stats(7, 1)["max_depth"], 0)
+        self.assertEqual(jf.compute_stats(7, 1)["key_count"], 0)
+        self.assertEqual(jf.compute_stats(True, 4)["top_level_type"],
+                         "boolean")
+        self.assertEqual(jf.compute_stats(None, 4)["top_level_type"],
+                         "null")
+        self.assertEqual(jf.compute_stats({}, 2)["max_depth"], 1)
+        self.assertEqual(jf.compute_stats([], 2)["max_depth"], 1)
+        self.assertEqual(jf.compute_stats({"a": {}}, 8)["max_depth"], 2)
+
+    def test_cli_stats(self):
+        code, out, _ = run_cli(
+            "--stats", stdin='{"a": {"b": [1, "x", true, null]}, "c": 2}')
+        self.assertEqual(code, 0)
+        stats = json.loads(out)
+        self.assertEqual(stats["top_level_type"], "object")
+        self.assertEqual(stats["key_count"], 3)
+        self.assertEqual(stats["max_depth"], 3)
+        self.assertEqual(stats["value_types"]["null"], 1)
+        # Raw input bytes as read (no trailing newline in this input).
+        self.assertEqual(stats["size_bytes"], 42)
+
+    def test_cli_stats_respects_minify(self):
+        code, out, _ = run_cli("--stats", "--minify", stdin='{"a": 1}')
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.strip().splitlines()), 1)
+        self.assertEqual(json.loads(out)["key_count"], 1)
+
+    def test_cli_stats_jsonl_one_line_per_document(self):
+        code, out, err = run_cli("--jsonl", "--stats",
+                                 stdin='{"a": 1}\n[1, 2]\n{bad}\n')
+        self.assertEqual(code, 1)
+        self.assertIn("line 3", err)
+        lines = out.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(json.loads(lines[0])["top_level_type"], "object")
+        self.assertEqual(json.loads(lines[1])["top_level_type"], "array")
+        self.assertEqual(json.loads(lines[1])["value_types"]["number"], 2)
+        self.assertEqual(json.loads(lines[1])["size_bytes"], 6)
+
+    def test_cli_stats_of_query_result(self):
+        code, out, _ = run_cli("--query", "a", "--stats",
+                               stdin='{"a": {"b": [10, 20]}}')
+        self.assertEqual(code, 0)
+        stats = json.loads(out)
+        self.assertEqual(stats["top_level_type"], "object")
+        self.assertEqual(stats["key_count"], 1)
+        self.assertEqual(stats["max_depth"], 2)
+        # Compact serialization of {"b": [10, 20]} is 13 bytes.
+        self.assertEqual(stats["size_bytes"], 13)
+
+    def test_cli_stats_invalid_input(self):
+        code, out, err = run_cli("--stats", stdin='{bad')
+        self.assertEqual(code, 1)
+        self.assertIn("invalid JSON", err)
+        self.assertEqual(out, "")
+
+    def test_cli_stats_conflicts(self):
+        code, _, err = run_cli("--stats", "--check", stdin='{"a": 1}')
+        self.assertEqual(code, 2)
+        self.assertIn("--stats cannot be combined with", err)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "data.json"
+            p.write_text('{"a": 1}', encoding="utf-8")
+            code, _, err = run_cli(str(p), "--in-place", "--stats")
+            self.assertEqual(code, 2)
+            self.assertIn("--in-place cannot be combined with --stats", err)
+            self.assertEqual(p.read_text(encoding="utf-8"), '{"a": 1}')
+            old = _write_json(d, "old.json", {"a": 1})
+            new = _write_json(d, "new.json", {"a": 1})
+            code, _, err = run_cli("--diff", old, new, "--stats")
+            self.assertEqual(code, 2)
+            self.assertIn("--diff cannot be combined with --stats", err)
+
+
+class TestQueryMalformedPaths(unittest.TestCase):
+    """Malformed --query paths used to be silently accepted (v1.6.0 fix):
+    a key right after an index, an index right after a dot, and a ']'
+    inside a key all parsed as if they were valid paths."""
+
+    def test_key_after_index_rejected(self):
+        for bad in ("a[0]b", "[0]a", "a[0][1]b"):
+            code, _, err = run_cli("--query", bad,
+                                   stdin='{"a": [{"b": 5}]}')
+            self.assertEqual(code, 2, msg=bad)
+            self.assertIn("invalid --query path", err)
+
+    def test_index_after_dot_rejected(self):
+        code, _, err = run_cli("--query", "a.[0]",
+                               stdin='{"a": [1]}')
+        self.assertEqual(code, 2)
+        self.assertIn("invalid --query path", err)
+
+    def test_bracket_in_key_rejected(self):
+        code, _, err = run_cli("--query", "a]b",
+                               stdin='{"a]b": 1}')
+        self.assertEqual(code, 2)
+        self.assertIn("invalid --query path", err)
+
+    def test_previously_rejected_paths_still_rejected(self):
+        for bad in ("a..b", ".a", "a.", "a[", "a[x]", "a[-1]"):
+            code, _, err = run_cli("--query", bad, stdin='{"a": 1}')
+            self.assertEqual(code, 2, msg=bad)
+            self.assertIn("invalid --query path", err)
+        code, _, err = run_cli("--query", "", stdin='{"a": 1}')
+        self.assertEqual(code, 2)
+        self.assertIn("empty --query path", err)
+
+    def test_valid_paths_still_parse(self):
+        self.assertEqual(jf.parse_query("a.b[0]"),
+                         [("key", "a"), ("key", "b"), ("index", 0)])
+        self.assertEqual(jf.parse_query("[0].name"),
+                         [("index", 0), ("key", "name")])
+        self.assertEqual(jf.parse_query("a[0][1]"),
+                         [("key", "a"), ("index", 0), ("index", 1)])
+        code, out, _ = run_cli("--query", "a[0].b",
+                               stdin='{"a": [{"b": 5}]}')
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "5")
+
+
 if __name__ == "__main__":
     unittest.main()

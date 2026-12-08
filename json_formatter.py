@@ -7,6 +7,7 @@ Usage:
     python json_formatter.py [FILE] --query a.b[0]
     python json_formatter.py [FILE] --dup-keys
     python json_formatter.py FILE --in-place
+    python json_formatter.py [FILE] --stats
     python json_formatter.py --diff OLD.json NEW.json
 
 If FILE is omitted, JSON is read from stdin. Output goes to stdout.
@@ -38,6 +39,14 @@ stderr (``warning: duplicate key "a" at $.obj (kept last value)``) —
 otherwise they are silently collapsed, as usual. Warnings never
 change the exit code; the output still keeps the last value.
 
+With --stats, a summary of the document is printed instead of the
+formatted JSON: the top-level type, the total number of object keys
+at every depth, the maximum nesting depth, a count of values by JSON
+type, and the size in bytes. In --jsonl mode one compact summary line
+is printed per document; with --query the summary describes the
+extracted value. --stats cannot be combined with --check, --diff, or
+--in-place.
+
 With --diff OLD.json NEW.json, the two files are compared structurally
 and every difference is printed, one per line, as a path plus the values:
 
@@ -61,6 +70,8 @@ import os
 import signal
 import sys
 import tempfile
+
+__version__ = "1.6.0"
 
 # Die quietly with SIGPIPE (exit 141) when downstream closes the pipe,
 # like a normal Unix tool, instead of a BrokenPipeError traceback.
@@ -136,6 +147,14 @@ def parse_args(argv=None):
         help="rewrite the input FILE with the formatted output instead "
              "of printing it (needs a FILE, not stdin; cannot be "
              "combined with --check, --query, or --diff)",
+    )
+    parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="print a summary of the document instead of the formatted "
+             "JSON: top-level type, total key count, max depth, "
+             "value-type counts, and size in bytes (cannot be combined "
+             "with --check, --diff, or --in-place)",
     )
     return parser.parse_args(argv)
 
@@ -235,17 +254,34 @@ def parse_query(path):
 
     Raises QueryError on a malformed path (empty path, leading/trailing or
     doubled '.', missing ']', non-numeric index). Keys may not contain '.',
-    '[' or ']'; use bracket indexes only for arrays.
+    '[' or ']'; use bracket indexes only for arrays. A key directly after
+    an index (``a[0]b``) or an index directly after a dot (``a.[0]``) is
+    also malformed: an index must follow a key or another index, and a
+    key after an index needs a '.' separator.
     """
     if not path:
         raise QueryError("empty --query path")
     tokens = []
     i, n = 0, len(path)
+    # What the previous token was: None at the start, then "key",
+    # "index", or "dot" (a '.' separator just consumed).
+    prev = None
     while i < n:
         ch = path[i]
         if ch == ".":
-            raise QueryError(f"invalid --query path {path!r}: unexpected '.'")
+            if prev in (None, "dot"):
+                raise QueryError(
+                    f"invalid --query path {path!r}: unexpected '.'")
+            i += 1
+            if i >= n:
+                raise QueryError(
+                    f"invalid --query path {path!r}: must not end with '.'")
+            prev = "dot"
+            continue
         if ch == "[":
+            if prev == "dot":
+                raise QueryError(
+                    f"invalid --query path {path!r}: unexpected '[' after '.'")
             j = path.find("]", i)
             if j == -1:
                 raise QueryError(f"invalid --query path {path!r}: missing ']'")
@@ -254,18 +290,21 @@ def parse_query(path):
                 raise QueryError(
                     f"invalid --query path {path!r}: bad array index {inner!r}")
             tokens.append(("index", int(inner)))
+            prev = "index"
             i = j + 1
-        else:
-            j = i
-            while j < n and path[j] not in ".[":
-                j += 1
-            tokens.append(("key", path[i:j]))
-            i = j
-        if i < n and path[i] == ".":
-            i += 1
-            if i >= n:
-                raise QueryError(
-                    f"invalid --query path {path!r}: must not end with '.'")
+            continue
+        if prev == "index":
+            raise QueryError(
+                f"invalid --query path {path!r}: expected '.' after ']'")
+        j = i
+        while j < n and path[j] not in ".[":
+            j += 1
+        if "]" in path[i:j]:
+            raise QueryError(
+                f"invalid --query path {path!r}: key may not contain ']'")
+        tokens.append(("key", path[i:j]))
+        prev = "key"
+        i = j
     return tokens
 
 
@@ -359,6 +398,71 @@ def format_json(data, args):
                       indent=args.indent)
 
 
+def _top_level_type(data):
+    if data is None:
+        return "null"
+    if isinstance(data, bool):
+        return "boolean"
+    if isinstance(data, dict):
+        return "object"
+    if isinstance(data, list):
+        return "array"
+    if isinstance(data, str):
+        return "string"
+    return "number"
+
+
+def compute_stats(data, size_bytes):
+    """Summarize a parsed JSON value as a dict.
+
+    ``key_count`` counts every object key at every depth; ``max_depth``
+    is 0 for a scalar top-level value, 1 for an empty/flat container,
+    and one more per nesting level; ``value_types`` counts every value
+    node by JSON type (containers included); ``size_bytes`` is the byte
+    length of the input the value came from (or, with --query, of the
+    extracted value serialized as compact JSON).
+
+    May raise RecursionError on a document nested past Python's
+    recursion limit; callers report that like any other too-deep input.
+    """
+    counts = {"object": 0, "array": 0, "string": 0,
+              "number": 0, "boolean": 0, "null": 0}
+    key_count = 0
+
+    def walk(value, depth):
+        nonlocal key_count
+        if isinstance(value, bool):
+            counts["boolean"] += 1
+            return depth
+        if isinstance(value, dict):
+            counts["object"] += 1
+            key_count += len(value)
+            if not value:
+                return depth + 1
+            return max(walk(v, depth + 1) for v in value.values())
+        if isinstance(value, list):
+            counts["array"] += 1
+            if not value:
+                return depth + 1
+            return max(walk(v, depth + 1) for v in value)
+        if isinstance(value, str):
+            counts["string"] += 1
+        elif isinstance(value, (int, float)):
+            counts["number"] += 1
+        elif value is None:
+            counts["null"] += 1
+        return depth
+
+    max_depth = walk(data, 0)
+    return {
+        "top_level_type": _top_level_type(data),
+        "key_count": key_count,
+        "max_depth": max_depth,
+        "value_types": counts,
+        "size_bytes": size_bytes,
+    }
+
+
 def process_jsonl(raw, args, query_tokens=None, out_lines=None):
     """Process JSON Lines input.
 
@@ -404,6 +508,30 @@ def process_jsonl(raw, args, query_tokens=None, out_lines=None):
                 print(f"error: line {lineno}: {exc}", file=sys.stderr)
                 had_error = True
                 continue
+        if args.stats:
+            try:
+                if query_tokens is not None:
+                    size = len(json.dumps(
+                        data, ensure_ascii=False,
+                        separators=(",", ":")).encode("utf-8"))
+                else:
+                    size = len(line.encode("utf-8"))
+                stats = compute_stats(data, size)
+            except RecursionError:
+                print(f"error: line {lineno}: invalid JSON: document is "
+                      f"nested too deeply", file=sys.stderr)
+                had_error = True
+                continue
+            # One compact line per document, so the output stays
+            # line-delimited like the rest of --jsonl mode.
+            text = json.dumps(stats, ensure_ascii=False,
+                              sort_keys=args.sort_keys,
+                              separators=(",", ":"))
+            if out_lines is not None:
+                out_lines.append(text)
+            else:
+                print(text)
+            continue
         if not args.check:
             try:
                 text = format_json(data, args)
@@ -526,6 +654,8 @@ def main(argv=None):
             conflicts.append("--indent")
         if args.in_place:
             conflicts.append("--in-place")
+        if args.stats:
+            conflicts.append("--stats")
         if conflicts:
             print(f"error: --diff cannot be combined with "
                   f"{', '.join(conflicts)} (they only apply when "
@@ -550,6 +680,16 @@ def main(argv=None):
                   "(it would replace the file with the extracted value)",
                   file=sys.stderr)
             return 2
+        if args.stats:
+            print("error: --in-place cannot be combined with --stats "
+                  "(--stats prints a summary instead of formatted JSON)",
+                  file=sys.stderr)
+            return 2
+
+    if args.stats and args.check:
+        print("error: --stats cannot be combined with --check "
+              "(--check prints nothing)", file=sys.stderr)
+        return 2
 
     raw = read_input(args.input)
 
@@ -594,6 +734,23 @@ def main(argv=None):
             return 1
 
     if args.check:
+        return 0
+
+    if args.stats:
+        if query_tokens is not None:
+            # The summary describes the extracted value; its size is
+            # the byte length of that value serialized as compact JSON.
+            size = len(json.dumps(data, ensure_ascii=False,
+                                  separators=(",", ":")).encode("utf-8"))
+        else:
+            size = len(raw.encode("utf-8"))
+        try:
+            stats = compute_stats(data, size)
+        except RecursionError:
+            print("error: invalid JSON: document is nested too deeply",
+                  file=sys.stderr)
+            return 1
+        print(format_json(stats, args))
         return 0
 
     try:
