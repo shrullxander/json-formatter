@@ -8,6 +8,7 @@ Usage:
     python json_formatter.py [FILE] --dup-keys
     python json_formatter.py FILE --in-place
     python json_formatter.py [FILE] --stats
+    python json_formatter.py [FILE] --tolerant
     python json_formatter.py --diff OLD.json NEW.json
 
 If FILE is omitted, JSON is read from stdin. Output goes to stdout.
@@ -38,6 +39,19 @@ With --dup-keys, duplicate object keys are reported as warnings on
 stderr (``warning: duplicate key "a" at $.obj (kept last value)``) —
 otherwise they are silently collapsed, as usual. Warnings never
 change the exit code; the output still keeps the last value.
+
+With --tolerant, trailing commas are accepted: a comma directly before
+``}`` or ``]`` (outside strings) is dropped before parsing, so JSON
+copied out of a JavaScript config or a hand-edited file parses instead
+of failing. Nothing else is tolerated — no comments, no single quotes,
+no unquoted keys — and a comma inside a string (``"a,b"``) is untouched.
+It composes with --check, --jsonl, --query, --stats, --diff and
+--in-place (which writes the canonical form back, trailing commas gone).
+
+A UTF-8 byte-order mark at the start of the input (written by some
+editors, notably on Windows) is stripped before parsing instead of
+being rejected as invalid JSON; the BOM bytes are not counted in
+--stats size_bytes.
 
 With --stats, a summary of the document is printed instead of the
 formatted JSON: the top-level type, the total number of object keys
@@ -71,7 +85,7 @@ import signal
 import sys
 import tempfile
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 # Die quietly with SIGPIPE (exit 141) when downstream closes the pipe,
 # like a normal Unix tool, instead of a BrokenPipeError traceback.
@@ -156,16 +170,33 @@ def parse_args(argv=None):
              "value-type counts, and size in bytes (cannot be combined "
              "with --check, --diff, or --in-place)",
     )
+    parser.add_argument(
+        "--tolerant",
+        action="store_true",
+        help="accept trailing commas: a comma directly before '}' or "
+             "']' (outside strings) is dropped before parsing, so JSON "
+             "copied from a JavaScript config parses; nothing else is "
+             "tolerated (no comments, no single quotes)",
+    )
     return parser.parse_args(argv)
 
 
 def read_input(path):
-    """Return the raw text of the input, or exit 1 with a clean error."""
+    """Return the raw text of the input, or exit 1 with a clean error.
+
+    A leading UTF-8 byte-order mark is stripped: some editors (notably
+    on Windows) write one, and json.loads rejects it ("Unexpected
+    UTF-8 BOM"), so a BOM-prefixed file used to fail validation even
+    though the document itself is fine. Files are opened as plain
+    UTF-8 and the BOM stripped explicitly (rather than utf-8-sig) so
+    stdin gets the same treatment — stdin has no encoding knob.
+    """
     try:
         if path is None:
-            return sys.stdin.read()
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read()
+            text = sys.stdin.read()
+        else:
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
     except OSError as exc:
         print(f"error: cannot read input: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -174,6 +205,9 @@ def read_input(path):
         # uncaught traceback; report it like any other unreadable input.
         print(f"error: cannot read input: invalid UTF-8: {exc}", file=sys.stderr)
         sys.exit(1)
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text
 
 
 class QueryError(ValueError):
@@ -234,14 +268,59 @@ def _reject_constant(name):
         f"invalid constant {name!r}: not valid JSON", name, 0)
 
 
-def parse_json(raw, *, dup_keys=False):
+def strip_trailing_commas(raw: str) -> str:
+    """Remove trailing commas: a comma directly before ``}`` or ``]``.
+
+    Walks the text once, tracking JSON string state (backslash escapes
+    included), and drops a comma when the next non-whitespace character
+    is a closing brace or bracket. A comma inside a string (``"a,b"``)
+    is untouched, and so is a comma before anything else — only the
+    trailing-comma shape is tolerated. Used by --tolerant.
+    """
+    out: list[str] = []
+    i, n = 0, len(raw)
+    in_string = False
+    while i < n:
+        ch = raw[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            if j < n and raw[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def parse_json(raw, *, dup_keys=False, tolerant=False):
     """Parse *raw* JSON; returns ``(data, dup_warnings)``.
 
     With ``dup_keys=True`` the parser records duplicate object keys
     and returns one warning string per duplicate (an empty list
-    otherwise). ``JSONDecodeError`` / ``RecursionError`` propagate to
-    the caller, which reports them like any other invalid input.
+    otherwise). With ``tolerant=True`` trailing commas are stripped
+    first (see strip_trailing_commas). ``JSONDecodeError`` /
+    ``RecursionError`` propagate to the caller, which reports them like
+    any other invalid input.
     """
+    if tolerant:
+        raw = strip_trailing_commas(raw)
     if dup_keys:
         data = json.loads(raw, object_pairs_hook=_object_pairs_hook,
                           parse_constant=_reject_constant)
@@ -486,7 +565,8 @@ def process_jsonl(raw, args, query_tokens=None, out_lines=None):
         if not line.strip():
             continue
         try:
-            data, dup_warnings = parse_json(line, dup_keys=args.dup_keys)
+            data, dup_warnings = parse_json(line, dup_keys=args.dup_keys,
+                                            tolerant=args.tolerant)
         except json.JSONDecodeError as exc:
             print(f"error: line {lineno}: invalid JSON: {exc}", file=sys.stderr)
             had_error = True
@@ -551,7 +631,7 @@ def process_jsonl(raw, args, query_tokens=None, out_lines=None):
     return 1 if had_error else 0
 
 
-def run_diff(old_path, new_path, dup_keys=False):
+def run_diff(old_path, new_path, dup_keys=False, tolerant=False):
     """Compare two JSON files; print differences, exit 0 if identical.
 
     Diff lines go to stdout, the summary count to stderr; unreadable or
@@ -561,7 +641,8 @@ def run_diff(old_path, new_path, dup_keys=False):
     for label, path in (("first", old_path), ("second", new_path)):
         raw = read_input(path)
         try:
-            data, dup_warnings = parse_json(raw, dup_keys=dup_keys)
+            data, dup_warnings = parse_json(raw, dup_keys=dup_keys,
+                                            tolerant=tolerant)
         except json.JSONDecodeError as exc:
             print(f"error: {label} file {path}: invalid JSON: {exc}",
                   file=sys.stderr)
@@ -661,7 +742,8 @@ def main(argv=None):
                   f"{', '.join(conflicts)} (they only apply when "
                   f"formatting a single document)", file=sys.stderr)
             return 2
-        return run_diff(args.diff[0], args.diff[1], dup_keys=args.dup_keys)
+        return run_diff(args.diff[0], args.diff[1],
+                        dup_keys=args.dup_keys, tolerant=args.tolerant)
 
     if args.in_place:
         # Rewriting only makes sense for a file; --check validates
@@ -711,7 +793,8 @@ def main(argv=None):
         return 1
 
     try:
-        data, dup_warnings = parse_json(raw, dup_keys=args.dup_keys)
+        data, dup_warnings = parse_json(raw, dup_keys=args.dup_keys,
+                                        tolerant=args.tolerant)
     except json.JSONDecodeError as exc:
         print(f"error: invalid JSON: {exc}", file=sys.stderr)
         return 1

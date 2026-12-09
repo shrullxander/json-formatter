@@ -517,5 +517,132 @@ class TestQueryMalformedPaths(unittest.TestCase):
         self.assertEqual(out.strip(), "5")
 
 
+class TestTolerant(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, name, text):
+        path = Path(self.tmp.name) / name
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_trailing_comma_in_object(self):
+        code, out, err = run_cli("--tolerant", stdin='{"a": 1,}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {"a": 1})
+
+    def test_trailing_comma_in_array_and_nested(self):
+        code, out, err = run_cli("--tolerant",
+                                 stdin='{"a": [1, 2,], "b": {"c": 3,},}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {"a": [1, 2], "b": {"c": 3}})
+
+    def test_trailing_comma_still_invalid_without_flag(self):
+        code, out, err = run_cli(stdin='{"a": 1,}')
+        self.assertEqual(code, 1)
+        self.assertIn("invalid JSON", err)
+
+    def test_comma_inside_string_untouched(self):
+        code, out, err = run_cli("--tolerant",
+                                 stdin='{"a": "x,y", "b": "z]",}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {"a": "x,y", "b": "z]"})
+
+    def test_double_comma_still_invalid(self):
+        code, _, err = run_cli("--tolerant", stdin='{"a": 1,, "b": 2}')
+        self.assertEqual(code, 1)
+        self.assertIn("invalid JSON", err)
+
+    def test_tolerant_with_check(self):
+        code, out, err = run_cli("--tolerant", "--check",
+                                 stdin='{"a": 1,}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out, "")
+
+    def test_tolerant_with_jsonl(self):
+        code, out, err = run_cli("--tolerant", "--jsonl", "--minify",
+                                 stdin='{"a": 1,}\n{"b": 2}\n')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual([json.loads(line) for line in out.splitlines()],
+                         [{"a": 1}, {"b": 2}])
+
+    def test_tolerant_with_diff(self):
+        a = self._write("a.json", '{"a": 1,}')
+        b = self._write("b.json", '{"a": 1}')
+        code, out, _ = run_cli("--tolerant", "--diff", a, b)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "identical")
+
+    def test_tolerant_with_query(self):
+        code, out, err = run_cli("--tolerant", "--query", "a",
+                                 stdin='{"a": [1, 2,],}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), [1, 2])
+
+    def test_tolerant_in_place_writes_canonical_form(self):
+        path = self._write("data.json", '{"a": 1,}')
+        code, _, err = run_cli("--tolerant", "--in-place", path)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(Path(path).read_text(encoding="utf-8"),
+                         '{\n  "a": 1\n}\n')
+
+    def test_strip_trailing_commas_unit(self):
+        self.assertEqual(jf.strip_trailing_commas('{"a": 1,}'),
+                         '{"a": 1}')
+        self.assertEqual(jf.strip_trailing_commas('{"a": "x,}", "b": 1}'),
+                         '{"a": "x,}", "b": 1}')
+        self.assertEqual(jf.strip_trailing_commas('{"a": "esc\\" ,"}'),
+                         '{"a": "esc\\" ,"}')
+        self.assertEqual(jf.strip_trailing_commas('[1, 2 , ]'), '[1, 2  ]')
+        # In '{"a": 1,,}' only the second comma sits before '}': it is
+        # stripped, the first stays, and the result is still invalid —
+        # which is why the CLI test above expects exit 1.
+        self.assertEqual(jf.strip_trailing_commas('{"a": 1,,}'),
+                         '{"a": 1,}')
+
+
+class TestBom(unittest.TestCase):
+    """A UTF-8 byte-order mark is stripped, not rejected as invalid JSON."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_bytes(self, name, data: bytes):
+        path = Path(self.tmp.name) / name
+        path.write_bytes(data)
+        return str(path)
+
+    def test_bom_file_formats(self):
+        path = self._write_bytes("bom.json", b'\xef\xbb\xbf{"a": 1}\n')
+        code, out, err = run_cli(path)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {"a": 1})
+
+    def test_bom_on_stdin_check_passes(self):
+        code, out, err = run_cli("--check",
+                                 stdin='\ufeff{"a": 1}')
+        self.assertEqual(code, 0, msg=err)
+
+    def test_bom_file_diffs_identical_to_plain(self):
+        a = self._write_bytes("a.json", b'\xef\xbb\xbf{"a": 1}')
+        b = self._write_bytes("b.json", b'{"a": 1}')
+        code, out, err = run_cli("--diff", a, b)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.strip(), "identical")
+
+    def test_bom_not_counted_in_stats_size(self):
+        path = self._write_bytes("bom.json", b'\xef\xbb\xbf{"a": 1}')
+        code, out, err = run_cli("--stats", path)
+        self.assertEqual(code, 0, msg=err)
+        # 8 bytes of JSON text; the 3 BOM bytes are not counted.
+        self.assertEqual(json.loads(out)["size_bytes"], 8)
+
+
 if __name__ == "__main__":
     unittest.main()

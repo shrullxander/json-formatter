@@ -74,6 +74,13 @@ printf '{"a": 1}\n[1, 2]\n' | python json_formatter.py --jsonl --stats
 # {"top_level_type":"object","key_count":1,"max_depth":1,...,"size_bytes":8}
 # {"top_level_type":"array","key_count":0,"max_depth":1,...,"size_bytes":6}
 
+# Accept trailing commas (JSON copied from a JavaScript config)
+echo '{"a": 1, "b": [2, 3,],}' | python json_formatter.py --tolerant
+# {
+#   "a": 1,
+#   "b": [2, 3]
+# }
+
 # Rewrite the file in place with the formatted output (needs a FILE,
 # not stdin; cannot combine with --check, --query, or --diff)
 python json_formatter.py data.json --in-place
@@ -222,6 +229,22 @@ length of that value serialized as compact JSON.
 
 `--stats` cannot be combined with `--check`, `--diff`, or `--in-place`
 (exit 2); invalid input still exits 1 with no output.
+
+## Trailing commas (`--tolerant`)
+
+`--tolerant` accepts one specific piece of almost-JSON: a trailing
+comma, i.e. a comma directly before `}` or `]` outside strings, as
+produced by JavaScript configs and hand-edited files. It composes with
+`--check`, `--jsonl`, `--query`, `--stats`, `--diff` and `--in-place`
+(which writes the canonical form back, trailing commas gone). Nothing
+else is tolerated — no comments, no single quotes, no unquoted keys —
+and a comma inside a string (`"a,b"`) is left alone. Without the flag,
+a trailing comma is invalid JSON, as before.
+
+A UTF-8 byte-order mark at the start of the input is stripped before
+parsing (some editors write one; `json.loads` would otherwise reject
+the file as invalid). The BOM bytes are not counted in `--stats`
+`size_bytes`.
 
 ## Exit codes
 
