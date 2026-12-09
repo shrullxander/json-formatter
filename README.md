@@ -81,6 +81,17 @@ echo '{"a": 1, "b": [2, 3,],}' | python json_formatter.py --tolerant
 #   "b": [2, 3]
 # }
 
+# Flatten nested objects/arrays to dot-notation keys
+echo '{"a": {"b": 1, "c": [2, 3]}, "d": 4}' | python json_formatter.py --flatten
+# {
+#   "a.b": 1,
+#   "a.c[0]": 2,
+#   "a.c[1]": 3,
+#   "d": 4
+# }
+# (empty containers are kept as values; two paths flattening to the
+# same key are an error, not a silent overwrite)
+
 # Rewrite the file in place with the formatted output (needs a FILE,
 # not stdin; cannot combine with --check, --query, or --diff)
 python json_formatter.py data.json --in-place
@@ -104,6 +115,9 @@ and the file's permissions are kept. All the formatting flags
   `--diff` (which compares two files).
 - In `--jsonl` mode the file is only rewritten when **every** line is
   valid; a single bad line leaves the file untouched and exits 1.
+- If the input file is a symlink, the file it points to is rewritten
+  and the link itself is left alone (replacing the link would silently
+  turn it into a regular file).
 
 Strict JSON: `NaN`, `Infinity`, and `-Infinity` are rejected as invalid
 input — Python's `json` module accepts them by default, but they are not
@@ -246,13 +260,29 @@ parsing (some editors write one; `json.loads` would otherwise reject
 the file as invalid). The BOM bytes are not counted in `--stats`
 `size_bytes`.
 
+## Flattening (`--flatten`)
+
+`--flatten` turns nested objects and arrays into dot-notation keys:
+`{"a": {"b": 1, "c": [2, 3]}, "d": 4}` becomes `{"a.b": 1,
+"a.c[0]": 2, "a.c[1]": 3, "d": 4}`. A top-level array flattens to
+keys like `"[0].a"`; a top-level scalar is unchanged. Empty objects
+and arrays are kept as values (`{"a": {}}` stays `{"a": {}}`), so
+flattening never silently drops a key, and two paths that flatten to
+the same key (`{"a.b": 1, "a": {"b": 2}}`) are an error instead of
+one value silently overwriting the other. It composes with `--query`
+(the query runs first, then the extracted value is flattened),
+`--jsonl` (per line), `--minify`/`--sort-keys`/`--indent`, `--in-place`
+(which writes the flattened form back) and `--stats` (whose summary
+then describes the flattened value); it cannot be combined with
+`--diff`.
+
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0 | Success (or valid JSON with `--check`; identical documents with `--diff`) |
-| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve; also documents that differ with `--diff` |
-| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE, `--diff` combined with `--query`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`) |
+| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve; also documents that differ with `--diff`; also a `--flatten` key collision |
+| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE, `--diff` combined with `--query`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`) |
 
 Invalid JSON produces a clean one-line error on stderr, e.g.:
 

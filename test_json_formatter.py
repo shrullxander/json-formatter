@@ -644,5 +644,104 @@ class TestBom(unittest.TestCase):
         self.assertEqual(json.loads(out)["size_bytes"], 8)
 
 
+class TestFlatten(unittest.TestCase):
+    """--flatten (v1.8.0): nested objects/arrays to dot-notation keys."""
+
+    def test_flattens_nested_objects_and_arrays(self):
+        self.assertEqual(
+            jf.flatten_json({"a": {"b": 1, "c": [2, 3]}, "d": 4}),
+            {"a.b": 1, "a.c[0]": 2, "a.c[1]": 3, "d": 4})
+
+    def test_flattens_top_level_array(self):
+        self.assertEqual(jf.flatten_json([{"a": 1}, 2]),
+                         {"[0].a": 1, "[1]": 2})
+
+    def test_scalar_and_empty_containers(self):
+        self.assertEqual(jf.flatten_json(5), 5)
+        self.assertEqual(jf.flatten_json("x"), "x")
+        self.assertEqual(jf.flatten_json({}), {})
+        self.assertEqual(jf.flatten_json([]), {})
+        self.assertEqual(jf.flatten_json({"a": {}, "b": []}),
+                         {"a": {}, "b": []})
+        self.assertEqual(jf.flatten_json({"a": {"b": {}}}), {"a.b": {}})
+
+    def test_collision_is_an_error(self):
+        with self.assertRaisesRegex(jf.FlattenError, "would collide"):
+            jf.flatten_json({"a.b": 1, "a": {"b": 2}})
+        with self.assertRaisesRegex(jf.FlattenError, "would collide"):
+            jf.flatten_json({"a": {"b": 1}, "a.b": 2})
+
+    def test_cli_flatten(self):
+        code, out, err = run_cli(
+            "--flatten", stdin='{"a": {"b": 1, "c": [2, 3]}, "d": 4}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out),
+                         {"a.b": 1, "a.c[0]": 2, "a.c[1]": 3, "d": 4})
+
+    def test_cli_flatten_collision_is_clean_error(self):
+        code, out, err = run_cli("--flatten",
+                                 stdin='{"a.b": 1, "a": {"b": 2}}')
+        self.assertEqual(code, 1)
+        self.assertIn("would collide", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_cli_flatten_composes_with_query(self):
+        code, out, err = run_cli("--flatten", "--query", "a",
+                                 stdin='{"a": {"b": 1}, "z": 9}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {"b": 1})
+
+    def test_cli_flatten_composes_with_jsonl_and_minify(self):
+        code, out, err = run_cli("--flatten", "--jsonl", "--minify",
+                                 stdin='{"a": {"b": 1}}\n{"x": [1, 2]}\n')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out, '{"a.b":1}\n{"x[0]":1,"x[1]":2}\n')
+
+    def test_cli_flatten_composes_with_stats(self):
+        # The summary describes the flattened value: 2 keys, depth 1.
+        code, out, err = run_cli("--flatten", "--stats",
+                                 stdin='{"a": {"b": 1, "c": 2}}')
+        self.assertEqual(code, 0, msg=err)
+        stats = json.loads(out)
+        self.assertEqual(stats["key_count"], 2)
+        self.assertEqual(stats["max_depth"], 1)
+
+    def test_cli_flatten_rejected_with_diff(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = _write_json(d, "old.json", {"a": 1})
+            b = _write_json(d, "new.json", {"a": 2})
+            code, _, err = run_cli("--diff", a, b, "--flatten")
+            self.assertEqual(code, 2)
+            self.assertIn("--diff cannot be combined with --flatten", err)
+
+    def test_cli_flatten_in_place_writes_flat_form(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "data.json"
+            p.write_text('{"a": {"b": 1}}', encoding="utf-8")
+            code, _, err = run_cli(str(p), "--flatten", "--in-place")
+            self.assertEqual(code, 0, msg=err)
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8")),
+                             {"a.b": 1})
+
+
+class TestInPlaceSymlink(unittest.TestCase):
+    """--in-place on a symlink (v1.8.0 fix): the write used to replace
+    the link itself with a regular file, leaving the real file
+    unformatted."""
+
+    def test_in_place_follows_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "target.json"
+            target.write_text('{"b":  1}', encoding="utf-8")
+            link = Path(d) / "link.json"
+            os.symlink(target, link)
+            code, _, err = run_cli(str(link), "--in-place")
+            self.assertEqual(code, 0, msg=err)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"),
+                             '{\n  "b": 1\n}\n')
+
+
 if __name__ == "__main__":
     unittest.main()

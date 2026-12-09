@@ -9,6 +9,7 @@ Usage:
     python json_formatter.py FILE --in-place
     python json_formatter.py [FILE] --stats
     python json_formatter.py [FILE] --tolerant
+    python json_formatter.py [FILE] --flatten
     python json_formatter.py --diff OLD.json NEW.json
 
 If FILE is omitted, JSON is read from stdin. Output goes to stdout.
@@ -53,6 +54,20 @@ editors, notably on Windows) is stripped before parsing instead of
 being rejected as invalid JSON; the BOM bytes are not counted in
 --stats size_bytes.
 
+With --flatten, nested objects and arrays are flattened to
+dot-notation keys: ``{"a": {"b": 1, "c": [2, 3]}, "d": 4}`` becomes
+``{"a.b": 1, "a.c[0]": 2, "a.c[1]": 3, "d": 4}``. A top-level array
+flattens to keys like ``"[0].a"``; a top-level scalar is unchanged.
+Empty objects and arrays are kept as values (``{"a": {}}`` stays
+``{"a": {}}``) so flattening never silently drops a key, and two
+paths that flatten to the same key (``{"a.b": 1, "a": {"b": 2}}``)
+are an error instead of one value silently overwriting the other.
+It composes with --query (the query runs first, then the extracted
+value is flattened), --jsonl (per line), --minify/--sort-keys/--indent,
+--in-place (which writes the flattened form back) and --stats (whose
+summary then describes the flattened value); it cannot be combined
+with --diff.
+
 With --stats, a summary of the document is printed instead of the
 formatted JSON: the top-level type, the total number of object keys
 at every depth, the maximum nesting depth, a count of values by JSON
@@ -85,7 +100,7 @@ import signal
 import sys
 import tempfile
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 # Die quietly with SIGPIPE (exit 141) when downstream closes the pipe,
 # like a normal Unix tool, instead of a BrokenPipeError traceback.
@@ -177,6 +192,14 @@ def parse_args(argv=None):
              "']' (outside strings) is dropped before parsing, so JSON "
              "copied from a JavaScript config parses; nothing else is "
              "tolerated (no comments, no single quotes)",
+    )
+    parser.add_argument(
+        "--flatten",
+        action="store_true",
+        help="flatten nested objects/arrays to dot-notation keys "
+             "({\"a\": {\"b\": 1}} -> {\"a.b\": 1}; arrays become "
+             "a[0], a[1]; empty containers are kept as values; two "
+             "paths flattening to the same key are an error)",
     )
     return parser.parse_args(argv)
 
@@ -416,6 +439,72 @@ def extract_query(data, tokens, path):
     return current
 
 
+class FlattenError(ValueError):
+    """A --flatten collision: two paths flatten to the same key."""
+
+
+def _flatten_set(out: dict, key: str, value) -> None:
+    """Set one flattened key, rejecting a collision.
+
+    Two different paths flattening to the same key (``{"a.b": 1, "a":
+    {"b": 2}}``) must be an error: silently keeping one value and
+    dropping the other would lose data the user never asked to lose.
+    """
+    if key in out:
+        raise FlattenError(
+            f"--flatten: key {key!r} would collide: two different paths "
+            f"in the document flatten to the same key")
+    out[key] = value
+
+
+def _flatten_into(value, prefix: str, out: dict) -> None:
+    """Recursively flatten *value* into *out* under *prefix*.
+
+    Objects contribute ``prefix.key`` entries, arrays ``prefix[n]``
+    entries. An empty object/array is kept as a value at its own key
+    (``{"a": {}}`` stays ``{"a": {}}``) so flattening never silently
+    drops a key; only a top-level empty container has no key to keep
+    and flattens to ``{}``.
+    """
+    if isinstance(value, dict):
+        if not value:
+            if prefix:
+                _flatten_set(out, prefix, value)
+            return
+        for key, child in value.items():
+            _flatten_into(child, f"{prefix}.{key}" if prefix else key, out)
+        return
+    if isinstance(value, list):
+        if not value:
+            if prefix:
+                _flatten_set(out, prefix, value)
+            return
+        for i, child in enumerate(value):
+            _flatten_into(child, f"{prefix}[{i}]", out)
+        return
+    _flatten_set(out, prefix, value)
+
+
+def flatten_json(data):
+    """Flatten nested objects/arrays to dot-notation keys.
+
+    ``{"a": {"b": 1, "c": [2, 3]}, "d": 4}`` becomes ``{"a.b": 1,
+    "a.c[0]": 2, "a.c[1]": 3, "d": 4}``. A top-level array flattens
+    to keys like ``"[0].a"``; a top-level scalar is returned
+    unchanged, and a top-level empty container becomes ``{}``. Empty
+    nested containers are kept as values, and colliding keys raise
+    FlattenError (see _flatten_set).
+
+    May raise RecursionError on a document nested past Python's
+    recursion limit; callers report that like any other too-deep input.
+    """
+    if isinstance(data, (dict, list)):
+        out: dict = {}
+        _flatten_into(data, "", out)
+        return out
+    return data
+
+
 def _json_equal(old, new):
     """JSON equality with type care: true != 1 (bool is not int here),
     while 1 == 1.0 (both JSON numbers)."""
@@ -588,6 +677,18 @@ def process_jsonl(raw, args, query_tokens=None, out_lines=None):
                 print(f"error: line {lineno}: {exc}", file=sys.stderr)
                 had_error = True
                 continue
+        if args.flatten:
+            try:
+                data = flatten_json(data)
+            except FlattenError as exc:
+                print(f"error: line {lineno}: {exc}", file=sys.stderr)
+                had_error = True
+                continue
+            except RecursionError:
+                print(f"error: line {lineno}: invalid JSON: document is "
+                      f"nested too deeply", file=sys.stderr)
+                had_error = True
+                continue
         if args.stats:
             try:
                 if query_tokens is not None:
@@ -673,7 +774,15 @@ def _write_in_place(path, text):
     a crash mid-write never leaves a half-written file behind. A
     failure is a clean exit 1 like any other unreadable input; the
     original file is left untouched.
+
+    When *path* is a symlink, the rename target is the file the link
+    points to, not the link itself: replacing the link would silently
+    turn it into a regular file and leave the real file unformatted.
+    The temp file is created in the target's directory, so the rename
+    stays on one filesystem.
     """
+    if os.path.islink(path):
+        path = os.path.realpath(path)
     try:
         mode = os.stat(path).st_mode
     except OSError:
@@ -737,6 +846,8 @@ def main(argv=None):
             conflicts.append("--in-place")
         if args.stats:
             conflicts.append("--stats")
+        if args.flatten:
+            conflicts.append("--flatten")
         if conflicts:
             print(f"error: --diff cannot be combined with "
                   f"{', '.join(conflicts)} (they only apply when "
@@ -814,6 +925,17 @@ def main(argv=None):
             data = extract_query(data, query_tokens, args.query)
         except QueryError as exc:
             print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+    if args.flatten:
+        try:
+            data = flatten_json(data)
+        except FlattenError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        except RecursionError:
+            print("error: invalid JSON: document is nested too deeply",
+                  file=sys.stderr)
             return 1
 
     if args.check:
