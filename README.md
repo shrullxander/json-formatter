@@ -98,6 +98,12 @@ python json_formatter.py data.json --in-place
 python json_formatter.py data.jsonl --jsonl --in-place
 # (in --jsonl mode the file is only rewritten when every line is valid;
 # a bad line leaves the file untouched)
+
+# Deep-merge the JSON objects from two or more files into one document
+python json_formatter.py --merge base.json override.json
+python json_formatter.py --merge defaults.json env.json user.json --sort-keys
+# (later files win on scalar conflicts; nested objects merge
+# recursively; lists are replaced, not concatenated)
 ```
 
 ## In-place editing (`--in-place`)
@@ -260,6 +266,45 @@ parsing (some editors write one; `json.loads` would otherwise reject
 the file as invalid). The BOM bytes are not counted in `--stats`
 `size_bytes`.
 
+## Merging files (`--merge`) (v1.9.0)
+
+`--merge FILE [FILE ...]` deep-merges the JSON objects from two or
+more files into a single document, which is then handled like any
+other input — formatted, queried, summarized, or validated:
+
+| Rule | Meaning |
+|------|---------|
+| Later file wins | on a scalar conflict the later file's value replaces the earlier one |
+| Objects merge recursively | `{"a": {"x": 1}}` + `{"a": {"y": 2}}` becomes `{"a": {"x": 1, "y": 2}}` |
+| Lists are replaced | `{"xs": [1, 2]}` + `{"xs": [7]}` becomes `{"xs": [7]}`, not `[1, 2, 7]` |
+| Object vs scalar | a dict only merges into a dict; otherwise the later value wins whole |
+
+```bash
+echo '{"a": {"x": 1, "y": 2}, "xs": [1, 2], "keep": 1}' > base.json
+echo '{"a": {"y": 9, "z": 3}, "xs": [7]}' > override.json
+python json_formatter.py --merge base.json override.json
+# {
+#   "a": {"x": 1, "y": 9, "z": 3},
+#   "xs": [7],
+#   "keep": 1
+# }
+```
+
+- **Every input's top level must be a JSON object.** An array, string,
+  number, or `null` at the top level of any file is a usage error
+  (exit 2) naming the file, e.g.
+  `error: other.json: top-level value must be a JSON object for --merge (got array)`.
+- **At least two files are required** (exit 2 otherwise), and the files
+  are given to `--merge` itself — do not also pass a positional FILE.
+- A missing, unreadable, or invalid file is reported like any other
+  bad input (exit 1, naming the file).
+- It composes with `--minify`, `--sort-keys`, `--indent`, `--stats`
+  (whose summary describes the merged document; `size_bytes` is the
+  byte length of the merged value serialized as compact JSON),
+  `--query` (which runs against the merged result), `--check`,
+  `--tolerant`, `--dup-keys`, and `--flatten`. It cannot be combined
+  with `--jsonl`, `--diff`, or `--in-place` (exit 2).
+
 ## Flattening (`--flatten`)
 
 `--flatten` turns nested objects and arrays into dot-notation keys:
@@ -269,7 +314,10 @@ keys like `"[0].a"`; a top-level scalar is unchanged. Empty objects
 and arrays are kept as values (`{"a": {}}` stays `{"a": {}}`), so
 flattening never silently drops a key, and two paths that flatten to
 the same key (`{"a.b": 1, "a": {"b": 2}}`) are an error instead of
-one value silently overwriting the other. It composes with `--query`
+one value silently overwriting the other. An empty-string key keeps
+its own segment: `{"": {"a": 1}}` flattens to `{".a": 1}` (v1.9.0 fix —
+the empty key used to vanish, silently merging its contents into the
+top level). It composes with `--query`
 (the query runs first, then the extracted value is flattened),
 `--jsonl` (per line), `--minify`/`--sort-keys`/`--indent`, `--in-place`
 (which writes the flattened form back) and `--stats` (whose summary
@@ -282,7 +330,7 @@ then describes the flattened value); it cannot be combined with
 |------|---------|
 | 0 | Success (or valid JSON with `--check`; identical documents with `--diff`) |
 | 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve; also documents that differ with `--diff`; also a `--flatten` key collision |
-| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE, `--diff` combined with `--query`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`) |
+| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE, `--diff` combined with `--query`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`, `--merge` with fewer than two files or combined with `--jsonl`/`--diff`/`--in-place`, or a `--merge` input whose top level is not a JSON object) |
 
 Invalid JSON produces a clean one-line error on stderr, e.g.:
 

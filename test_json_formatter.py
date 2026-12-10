@@ -743,5 +743,196 @@ class TestInPlaceSymlink(unittest.TestCase):
                              '{\n  "b": 1\n}\n')
 
 
+class TestMerge(unittest.TestCase):
+    """--merge (v1.9.0): deep-merge JSON objects from two or more files."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, name, value):
+        path = Path(self.tmp.name) / name
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return str(path)
+
+    def test_deep_merge_unit(self):
+        self.assertEqual(
+            jf.deep_merge({"a": {"x": 1, "y": 2}, "k": 1},
+                          {"a": {"y": 9, "z": 3}, "n": True}),
+            {"a": {"x": 1, "y": 9, "z": 3}, "k": 1, "n": True})
+
+    def test_deep_merge_lists_replaced_not_concatenated(self):
+        self.assertEqual(jf.deep_merge({"xs": [1, 2]}, {"xs": [7]}),
+                         {"xs": [7]})
+        self.assertEqual(jf.deep_merge({"xs": [1]}, {"xs": []}),
+                         {"xs": []})
+
+    def test_deep_merge_scalar_overrides_and_vice_versa(self):
+        # A scalar replaces a dict, and a dict replaces a scalar: only
+        # dict-into-dict recurses.
+        self.assertEqual(jf.deep_merge({"a": {"x": 1}}, {"a": 5}),
+                         {"a": 5})
+        self.assertEqual(jf.deep_merge({"a": 5}, {"a": {"x": 1}}),
+                         {"a": {"x": 1}})
+        self.assertEqual(jf.deep_merge({"a": None}, {"a": 1}), {"a": 1})
+
+    def test_deep_merge_does_not_mutate_inputs(self):
+        base = {"a": {"x": 1}, "xs": [1, 2]}
+        override = {"a": {"y": 2}, "xs": [3]}
+        merged = jf.deep_merge(base, override)
+        self.assertEqual(merged, {"a": {"x": 1, "y": 2}, "xs": [3]})
+        self.assertEqual(base, {"a": {"x": 1}, "xs": [1, 2]})
+        self.assertEqual(override, {"a": {"y": 2}, "xs": [3]})
+        # Mutating the result must not reach back into the inputs.
+        merged["a"]["x"] = 99
+        merged["xs"].append(4)
+        self.assertEqual(base, {"a": {"x": 1}, "xs": [1, 2]})
+
+    def test_cli_basic_merge_later_file_wins(self):
+        a = self._write("a.json", {"a": 1, "b": 2})
+        b = self._write("b.json", {"b": 20, "c": 3})
+        code, out, err = run_cli("--merge", a, b, "--minify")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {"a": 1, "b": 20, "c": 3})
+
+    def test_cli_deep_merge_and_list_replacement(self):
+        a = self._write("a.json",
+                        {"a": {"x": 1, "y": 2}, "xs": [1, 2], "keep": 1})
+        b = self._write("b.json",
+                        {"a": {"y": 9, "z": 3}, "xs": [7]})
+        code, out, err = run_cli("--merge", a, b)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out),
+                         {"a": {"x": 1, "y": 9, "z": 3}, "xs": [7],
+                          "keep": 1})
+
+    def test_cli_three_files_apply_in_order(self):
+        a = self._write("a.json", {"v": 1, "x": 1})
+        b = self._write("b.json", {"v": 2})
+        c = self._write("c.json", {"v": 3, "y": 1})
+        code, out, err = run_cli("--merge", a, b, c, "--minify")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {"v": 3, "x": 1, "y": 1})
+
+    def test_cli_non_object_top_level_is_usage_error(self):
+        a = self._write("a.json", {"a": 1})
+        for bad in ([1, 2], "text", 5, None, True):
+            b = self._write("b.json", bad)
+            code, out, err = run_cli("--merge", a, b)
+            self.assertEqual(code, 2, msg=bad)
+            self.assertIn(b, err)
+            self.assertIn("top-level value must be a JSON object", err)
+            self.assertEqual(out, "")
+
+    def test_cli_missing_file_errors_cleanly(self):
+        a = self._write("a.json", {"a": 1})
+        code, out, err = run_cli("--merge", a, "/nonexistent/b.json")
+        self.assertEqual(code, 1)
+        self.assertIn("cannot read input", err)
+        self.assertIn("/nonexistent/b.json", err)
+        self.assertEqual(out, "")
+
+    def test_cli_invalid_json_names_the_file(self):
+        a = self._write("a.json", {"a": 1})
+        bad = Path(self.tmp.name) / "bad.json"
+        bad.write_text("{not json", encoding="utf-8")
+        code, out, err = run_cli("--merge", a, str(bad))
+        self.assertEqual(code, 1)
+        self.assertIn(str(bad), err)
+        self.assertIn("invalid JSON", err)
+        self.assertEqual(out, "")
+
+    def test_cli_needs_two_files(self):
+        a = self._write("a.json", {"a": 1})
+        code, _, err = run_cli("--merge", a)
+        self.assertEqual(code, 2)
+        self.assertIn("at least two files", err)
+
+    def test_cli_rejects_positional_file(self):
+        a = self._write("a.json", {"a": 1})
+        b = self._write("b.json", {"b": 2})
+        code, _, err = run_cli(a, "--merge", a, b)
+        self.assertEqual(code, 2)
+        self.assertIn("do not also pass FILE", err)
+
+    def test_cli_conflicts_with_jsonl_diff_and_in_place(self):
+        a = self._write("a.json", {"a": 1})
+        b = self._write("b.json", {"b": 2})
+        code, _, err = run_cli("--merge", a, b, "--jsonl")
+        self.assertEqual(code, 2)
+        self.assertIn("--merge cannot be combined with --jsonl", err)
+        code, _, err = run_cli("--merge", a, b, "--in-place")
+        self.assertEqual(code, 2)
+        self.assertIn("--merge cannot be combined with --in-place", err)
+        code, _, err = run_cli("--diff", a, b, "--merge", a, b)
+        self.assertEqual(code, 2)
+        self.assertIn("--diff cannot be combined with --merge", err)
+
+    def test_cli_composes_with_sort_keys_minify_and_indent(self):
+        a = self._write("a.json", {"b": 1, "a": {"z": 1}})
+        b = self._write("b.json", {"a": {"y": 2}})
+        code, out, err = run_cli("--merge", a, b, "--minify",
+                                 "--sort-keys")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.strip(), '{"a":{"y":2,"z":1},"b":1}')
+        code, out, err = run_cli("--merge", a, b, "--indent", "4")
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn('    "a": {', out)
+
+    def test_cli_composes_with_query(self):
+        a = self._write("a.json", {"a": {"x": 1}})
+        b = self._write("b.json", {"a": {"x": 9, "y": 2}})
+        code, out, err = run_cli("--merge", a, b, "--query", "a.x")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.strip(), "9")
+        code, _, err = run_cli("--merge", a, b, "--query", "a.zz")
+        self.assertEqual(code, 1)
+        self.assertIn("not found", err)
+
+    def test_cli_composes_with_stats_and_check(self):
+        a = self._write("a.json", {"a": {"x": 1}, "k": 1})
+        b = self._write("b.json", {"a": {"y": 2}})
+        code, out, err = run_cli("--merge", a, b, "--stats")
+        self.assertEqual(code, 0, msg=err)
+        stats = json.loads(out)
+        self.assertEqual(stats["top_level_type"], "object")
+        self.assertEqual(stats["key_count"], 4)
+        # Compact serialization of the merged document.
+        self.assertEqual(stats["size_bytes"],
+                         len(b'{"a":{"x":1,"y":2},"k":1}'))
+        code, out, err = run_cli("--merge", a, b, "--check")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out, "")
+
+
+class TestFlattenEmptyKey(unittest.TestCase):
+    """--flatten with an empty-string key (v1.9.0 fix): the empty key
+    used to vanish — ``{"": {"a": 1}}`` flattened to ``{"a": 1}``,
+    silently merging its contents into the top level and reporting a
+    spurious collision against a real top-level ``"a"``."""
+
+    def test_empty_key_keeps_its_segment(self):
+        self.assertEqual(jf.flatten_json({"": {"a": 1}}), {".a": 1})
+        self.assertEqual(jf.flatten_json({"": 1}), {"": 1})
+        self.assertEqual(jf.flatten_json({"": {"b": 2}, "a": 1}),
+                         {".b": 2, "a": 1})
+        self.assertEqual(jf.flatten_json({"": {}}), {"": {}})
+
+    def test_empty_key_does_not_collide_with_top_level_key(self):
+        self.assertEqual(jf.flatten_json({"": {"a": 1}, "a": 2}),
+                         {".a": 1, "a": 2})
+
+    def test_real_collision_still_reported(self):
+        with self.assertRaisesRegex(jf.FlattenError, "would collide"):
+            jf.flatten_json({"a.b": 1, "a": {"b": 2}})
+
+    def test_cli_flatten_empty_key(self):
+        code, out, err = run_cli("--flatten", stdin='{"": {"a": 1}}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {".a": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

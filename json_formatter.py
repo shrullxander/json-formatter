@@ -10,6 +10,7 @@ Usage:
     python json_formatter.py [FILE] --stats
     python json_formatter.py [FILE] --tolerant
     python json_formatter.py [FILE] --flatten
+    python json_formatter.py --merge base.json override.json
     python json_formatter.py --diff OLD.json NEW.json
 
 If FILE is omitted, JSON is read from stdin. Output goes to stdout.
@@ -66,7 +67,22 @@ It composes with --query (the query runs first, then the extracted
 value is flattened), --jsonl (per line), --minify/--sort-keys/--indent,
 --in-place (which writes the flattened form back) and --stats (whose
 summary then describes the flattened value); it cannot be combined
-with --diff.
+with --diff. An empty-string key keeps its own segment: ``{"": {"a":
+1}}`` flattens to ``{".a": 1}``, not ``{"a": 1}`` — the empty key used
+to vanish, silently merging its contents into the top level and
+reporting a spurious collision against a real top-level ``"a"``.
+
+With --merge FILE [FILE ...], the JSON objects from two or more files
+are deep-merged into one document: later files win on scalar
+conflicts, nested objects merge recursively, and lists are replaced,
+not concatenated. Each input's top level must be a JSON object
+(anything else is a usage error, exit 2, naming the file); a missing,
+unreadable, or invalid file is reported like any other bad input
+(exit 1). The merged result is then handled like a single document:
+--minify, --sort-keys, --indent, --stats, --query and --check all
+apply to it. --merge cannot be combined with --jsonl, --diff or
+--in-place, and takes its files as its own arguments (do not also
+pass a positional FILE).
 
 With --stats, a summary of the document is printed instead of the
 formatted JSON: the top-level type, the total number of object keys
@@ -90,17 +106,18 @@ Exit code is 0 when the documents are identical (prints "identical"),
 Exit codes:
     0  success (or valid JSON with --check; identical documents with --diff)
     1  invalid JSON / unreadable input (in --jsonl mode: at least one line invalid)
-    2  argument error (argparse default)
+    2  argument error (argparse default); also a --merge input whose top level is not a JSON object, fewer than two --merge files, or a --merge/--diff/--in-place conflict
 """
 
 import argparse
+import copy
 import json
 import os
 import signal
 import sys
 import tempfile
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 # Die quietly with SIGPIPE (exit 141) when downstream closes the pipe,
 # like a normal Unix tool, instead of a BrokenPipeError traceback.
@@ -200,6 +217,18 @@ def parse_args(argv=None):
              "({\"a\": {\"b\": 1}} -> {\"a.b\": 1}; arrays become "
              "a[0], a[1]; empty containers are kept as values; two "
              "paths flattening to the same key are an error)",
+    )
+    parser.add_argument(
+        "--merge",
+        nargs="+",
+        metavar="FILE",
+        default=None,
+        help="deep-merge the JSON objects from two or more files into "
+             "one document (later files win on scalar conflicts; "
+             "nested objects merge recursively; lists are replaced, "
+             "not concatenated); composes with --minify, --sort-keys, "
+             "--indent, --stats, --query and --check; cannot be "
+             "combined with --jsonl, --diff or --in-place",
     )
     return parser.parse_args(argv)
 
@@ -457,30 +486,39 @@ def _flatten_set(out: dict, key: str, value) -> None:
     out[key] = value
 
 
-def _flatten_into(value, prefix: str, out: dict) -> None:
+def _flatten_into(value, prefix, out: dict) -> None:
     """Recursively flatten *value* into *out* under *prefix*.
 
     Objects contribute ``prefix.key`` entries, arrays ``prefix[n]``
     entries. An empty object/array is kept as a value at its own key
     (``{"a": {}}`` stays ``{"a": {}}``) so flattening never silently
     drops a key; only a top-level empty container has no key to keep
-    and flattens to ``{}``.
+    and flattens to ``{}``. *prefix* is None at the top level (no key
+    yet); an empty-string key contributes its own segment, so ``{"": 
+    {"a": 1}}`` flattens to ``{".a": 1}``. It used to be flattened
+    with ``""`` as the prefix, which is indistinguishable from "no
+    prefix yet": the empty key vanished, ``{"": {"b": 2}, "a": 1}``
+    silently became ``{"b": 2, "a": 1}``, and ``{"": {"a": 1}, "a": 2}``
+    raised a spurious collision for two genuinely different paths.
     """
     if isinstance(value, dict):
         if not value:
-            if prefix:
+            if prefix is not None:
                 _flatten_set(out, prefix, value)
             return
         for key, child in value.items():
-            _flatten_into(child, f"{prefix}.{key}" if prefix else key, out)
+            child_prefix = f"{prefix}.{key}" if prefix is not None else key
+            _flatten_into(child, child_prefix, out)
         return
     if isinstance(value, list):
         if not value:
-            if prefix:
+            if prefix is not None:
                 _flatten_set(out, prefix, value)
             return
         for i, child in enumerate(value):
-            _flatten_into(child, f"{prefix}[{i}]", out)
+            child_prefix = (f"{prefix}[{i}]" if prefix is not None
+                            else f"[{i}]")
+            _flatten_into(child, child_prefix, out)
         return
     _flatten_set(out, prefix, value)
 
@@ -493,16 +531,77 @@ def flatten_json(data):
     to keys like ``"[0].a"``; a top-level scalar is returned
     unchanged, and a top-level empty container becomes ``{}``. Empty
     nested containers are kept as values, and colliding keys raise
-    FlattenError (see _flatten_set).
+    FlattenError (see _flatten_set). An empty-string key keeps its own
+    segment: ``{"": {"a": 1}}`` becomes ``{".a": 1}``.
 
     May raise RecursionError on a document nested past Python's
     recursion limit; callers report that like any other too-deep input.
     """
     if isinstance(data, (dict, list)):
         out: dict = {}
-        _flatten_into(data, "", out)
+        _flatten_into(data, None, out)
         return out
     return data
+
+
+class MergeError(ValueError):
+    """A --merge input problem, carrying the exit code to report it with:
+
+    1 for an unreadable or invalid file, 2 for a non-object top level.
+    """
+
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+def deep_merge(base, override):
+    """Return a new dict merging *override* into *base* (both objects).
+
+    Nested dicts merge recursively; every other value — scalars,
+    lists, null — is replaced by the later file's value, so lists are
+    replaced, not concatenated. Neither input is mutated: merged dicts
+    are built fresh, and replaced values are deep-copied so the result
+    owns its own structure.
+    """
+    merged = dict(base)
+    for key, value in override.items():
+        if (key in merged and isinstance(merged[key], dict)
+                and isinstance(value, dict)):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def load_merge_files(paths, dup_keys=False, tolerant=False):
+    """Parse each --merge file and deep-merge them into one document.
+
+    Every file must contain a JSON object at the top level. Raises
+    MergeError: code 1 for a missing, unreadable, or invalid file
+    (naming the file, like the tool's other input errors — a file
+    that cannot be read exits inside read_input the same way), code 2
+    for a non-object top level.
+    """
+    merged: dict = {}
+    for path in paths:
+        raw = read_input(path)
+        try:
+            data, dup_warnings = parse_json(raw, dup_keys=dup_keys,
+                                            tolerant=tolerant)
+        except json.JSONDecodeError as exc:
+            raise MergeError(f"{path}: invalid JSON: {exc}", 1)
+        except RecursionError:
+            raise MergeError(f"{path}: invalid JSON: document is nested "
+                             f"too deeply", 1)
+        for warning in dup_warnings:
+            print(f"warning: {path}: {warning}", file=sys.stderr)
+        if not isinstance(data, dict):
+            raise MergeError(
+                f"{path}: top-level value must be a JSON object for "
+                f"--merge (got {_top_level_type(data)})", 2)
+        merged = deep_merge(merged, data)
+    return merged
 
 
 def _json_equal(old, new):
@@ -848,6 +947,8 @@ def main(argv=None):
             conflicts.append("--stats")
         if args.flatten:
             conflicts.append("--flatten")
+        if args.merge is not None:
+            conflicts.append("--merge")
         if conflicts:
             print(f"error: --diff cannot be combined with "
                   f"{', '.join(conflicts)} (they only apply when "
@@ -855,6 +956,29 @@ def main(argv=None):
             return 2
         return run_diff(args.diff[0], args.diff[1],
                         dup_keys=args.dup_keys, tolerant=args.tolerant)
+
+    if args.merge is not None:
+        # --merge takes its files as its own arguments; --jsonl and
+        # --in-place only make sense for a single input file, so they
+        # are rejected here (--diff is rejected by its own guard above).
+        if args.input is not None:
+            print("error: --merge takes its files as arguments; do not "
+                  "also pass FILE", file=sys.stderr)
+            return 2
+        if len(args.merge) < 2:
+            print("error: --merge needs at least two files",
+                  file=sys.stderr)
+            return 2
+        conflicts = []
+        if args.jsonl:
+            conflicts.append("--jsonl")
+        if args.in_place:
+            conflicts.append("--in-place")
+        if conflicts:
+            print(f"error: --merge cannot be combined with "
+                  f"{', '.join(conflicts)} (they only apply when "
+                  f"formatting a single document)", file=sys.stderr)
+            return 2
 
     if args.in_place:
         # Rewriting only makes sense for a file; --check validates
@@ -884,41 +1008,52 @@ def main(argv=None):
               "(--check prints nothing)", file=sys.stderr)
         return 2
 
-    raw = read_input(args.input)
+    if args.merge is not None:
+        try:
+            data = load_merge_files(args.merge, dup_keys=args.dup_keys,
+                                    tolerant=args.tolerant)
+        except MergeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return exc.code
+        # No single input text: --stats sizes the merged value below,
+        # like it sizes a --query result.
+        raw = None
+    else:
+        raw = read_input(args.input)
 
-    if args.jsonl:
-        # An empty/blank-only stream is a valid stream with zero documents.
-        if args.in_place:
-            out_lines: list[str] = []
-            code = process_jsonl(raw, args, query_tokens, out_lines)
-            if code == 0:
-                # Only rewrite when every line was valid; a bad line
-                # leaves the file untouched rather than half-rewritten.
-                _write_in_place(args.input,
-                                "".join(line + "\n" for line in out_lines))
-            return code
-        return process_jsonl(raw, args, query_tokens)
+        if args.jsonl:
+            # An empty/blank-only stream is a valid stream with zero documents.
+            if args.in_place:
+                out_lines: list[str] = []
+                code = process_jsonl(raw, args, query_tokens, out_lines)
+                if code == 0:
+                    # Only rewrite when every line was valid; a bad line
+                    # leaves the file untouched rather than half-rewritten.
+                    _write_in_place(args.input,
+                                    "".join(line + "\n" for line in out_lines))
+                return code
+            return process_jsonl(raw, args, query_tokens)
 
-    if not raw.strip():
-        print("error: invalid JSON: empty input", file=sys.stderr)
-        return 1
+        if not raw.strip():
+            print("error: invalid JSON: empty input", file=sys.stderr)
+            return 1
 
-    try:
-        data, dup_warnings = parse_json(raw, dup_keys=args.dup_keys,
-                                        tolerant=args.tolerant)
-    except json.JSONDecodeError as exc:
-        print(f"error: invalid JSON: {exc}", file=sys.stderr)
-        return 1
-    except RecursionError:
-        # A document nested past Python's recursion limit used to crash
-        # with an uncaught RecursionError traceback; it is invalid input
-        # for this tool, so report it cleanly like any other bad JSON.
-        print("error: invalid JSON: document is nested too deeply",
-              file=sys.stderr)
-        return 1
+        try:
+            data, dup_warnings = parse_json(raw, dup_keys=args.dup_keys,
+                                            tolerant=args.tolerant)
+        except json.JSONDecodeError as exc:
+            print(f"error: invalid JSON: {exc}", file=sys.stderr)
+            return 1
+        except RecursionError:
+            # A document nested past Python's recursion limit used to crash
+            # with an uncaught RecursionError traceback; it is invalid input
+            # for this tool, so report it cleanly like any other bad JSON.
+            print("error: invalid JSON: document is nested too deeply",
+                  file=sys.stderr)
+            return 1
 
-    for warning in dup_warnings:
-        print(f"warning: {warning}", file=sys.stderr)
+        for warning in dup_warnings:
+            print(f"warning: {warning}", file=sys.stderr)
 
     if query_tokens is not None:
         try:
@@ -942,9 +1077,9 @@ def main(argv=None):
         return 0
 
     if args.stats:
-        if query_tokens is not None:
-            # The summary describes the extracted value; its size is
-            # the byte length of that value serialized as compact JSON.
+        if query_tokens is not None or args.merge is not None:
+            # The summary describes the extracted/merged value; its size
+            # is the byte length of that value serialized as compact JSON.
             size = len(json.dumps(data, ensure_ascii=False,
                                   separators=(",", ":")).encode("utf-8"))
         else:
