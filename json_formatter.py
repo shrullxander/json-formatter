@@ -12,6 +12,7 @@ Usage:
     python json_formatter.py [FILE] --flatten
     python json_formatter.py --merge base.json override.json
     python json_formatter.py --diff OLD.json NEW.json
+    python json_formatter.py FILE --validate-schema-lite SCHEMA.json
 
 If FILE is omitted, JSON is read from stdin. Output goes to stdout.
 
@@ -103,10 +104,28 @@ and every difference is printed, one per line, as a path plus the values:
 Exit code is 0 when the documents are identical (prints "identical"),
 1 when they differ (or the input is invalid), 2 on a usage error.
 
+With --validate-schema-lite SCHEMA.json, the document is checked
+against a tiny schema file and either "valid" is printed (exit 0)
+or one violation per line (exit 1). The schema is a JSON object
+with optional "required" (a list of top-level keys that must be
+present) and "types" (a mapping from key to a type name — "string",
+"number", "integer", "boolean", "array", "object", "null", or "any";
+"number" accepts ints and floats but not booleans, and "integer"
+accepts ints but not booleans). A type may also be a nested schema
+({"required": [...], "types": {...}}) for an object value, or
+{"items": <type>} to check every element of an array. It composes
+with --query (the extracted value is validated), --jsonl (each line
+is validated, violations reported with line numbers, valid lines
+print nothing), --merge (the merged document is validated),
+--tolerant and --dup-keys; it cannot be combined with --diff,
+--check, --stats, --flatten, --in-place, --minify, --sort-keys, or
+a non-default --indent. A missing, unreadable, invalid, or
+malformed schema file is a usage error (exit 2) naming the file.
+
 Exit codes:
-    0  success (or valid JSON with --check; identical documents with --diff)
-    1  invalid JSON / unreadable input (in --jsonl mode: at least one line invalid)
-    2  argument error (argparse default); also a --merge input whose top level is not a JSON object, fewer than two --merge files, or a --merge/--diff/--in-place conflict
+    0  success (or valid JSON with --check; identical documents with --diff; a document passing --validate-schema-lite)
+    1  invalid JSON / unreadable input (in --jsonl mode: at least one line invalid); also a document that violates --validate-schema-lite
+    2  argument error (argparse default); also a --merge input whose top level is not a JSON object, fewer than two --merge files, a --merge/--diff/--in-place conflict, a --validate-schema-lite conflict, or a missing/invalid/malformed schema file
 """
 
 import argparse
@@ -117,7 +136,7 @@ import signal
 import sys
 import tempfile
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 # Die quietly with SIGPIPE (exit 141) when downstream closes the pipe,
 # like a normal Unix tool, instead of a BrokenPipeError traceback.
@@ -229,6 +248,20 @@ def parse_args(argv=None):
              "not concatenated); composes with --minify, --sort-keys, "
              "--indent, --stats, --query and --check; cannot be "
              "combined with --jsonl, --diff or --in-place",
+    )
+    parser.add_argument(
+        "--validate-schema-lite",
+        metavar="SCHEMA",
+        default=None,
+        help="validate the document against a small schema file "
+             "({\"required\": [...], \"types\": {\"key\": \"string\"}}; "
+             "types: string, number, integer, boolean, array, object, "
+             "null, any; a nested schema or {\"items\": ...} is allowed "
+             "as a type); prints \"valid\" or one violation per line "
+             "(exit 1); composes with --query, --jsonl, --merge, "
+             "--tolerant and --dup-keys; cannot be combined with "
+             "--diff, --check, --stats, --flatten, --in-place, "
+             "--minify, --sort-keys or a non-default --indent",
     )
     return parser.parse_args(argv)
 
@@ -564,7 +597,12 @@ def deep_merge(base, override):
     are built fresh, and replaced values are deep-copied so the result
     owns its own structure.
     """
-    merged = dict(base)
+    # Deep-copy the base: a plain dict(base) shares nested dicts and
+    # lists with the input, so mutating the merged result used to reach
+    # back into the base for keys the override never touched (only
+    # overridden keys were detached, via the recursion / deepcopy
+    # below). The result must own its whole structure.
+    merged = copy.deepcopy(base)
     for key, value in override.items():
         if (key in merged and isinstance(merged[key], dict)
                 and isinstance(value, dict)):
@@ -602,6 +640,177 @@ def load_merge_files(paths, dup_keys=False, tolerant=False):
                 f"--merge (got {_top_level_type(data)})", 2)
         merged = deep_merge(merged, data)
     return merged
+
+
+class SchemaError(ValueError):
+    """A --validate-schema-lite schema file problem (exit 2)."""
+
+
+SCHEMA_TYPES = frozenset(
+    {"string", "number", "integer", "boolean", "array", "object",
+     "null", "any"})
+
+
+def _validate_type_spec(spec, where):
+    """Check one type spec's shape; raise SchemaError if malformed.
+
+    A spec is a type name ("string", "number", ...), a nested schema
+    (an object with "required" and/or "types"), or {"items": <spec>}
+    for an array whose elements must all match <spec>. Anything else
+    — an unknown type name, a dict mixing "items" with schema keys,
+    an empty dict, a list, a number — is a schema error, reported
+    before any document is validated so a typo'd schema fails fast
+    instead of silently passing documents.
+    """
+    if isinstance(spec, str):
+        if spec not in SCHEMA_TYPES:
+            raise SchemaError(
+                f"schema {where}: unknown type {spec!r} (expected one of "
+                f"{', '.join(sorted(SCHEMA_TYPES))})")
+        return
+    if isinstance(spec, dict):
+        if set(spec) == {"items"}:
+            _validate_type_spec(spec["items"], f"{where} items")
+            return
+        if spec and set(spec) <= {"required", "types"}:
+            _validate_schema(spec, where)
+            return
+        raise SchemaError(
+            f"schema {where}: invalid type spec {spec!r}: expected a "
+            f"type name, {{\"items\": ...}} or a nested schema "
+            f"({{\"required\": [...], \"types\": {{...}}}})")
+    raise SchemaError(
+        f"schema {where}: invalid type spec {spec!r}: expected a type "
+        f"name, {{\"items\": ...}} or a nested schema")
+
+
+def _validate_schema(schema, where="$schema"):
+    """Check a schema object's shape; raise SchemaError if malformed.
+
+    Only "required" (a list of strings) and "types" (an object mapping
+    keys to type specs) are known keys; anything else is a typo worth
+    failing on rather than silently ignoring.
+    """
+    if not isinstance(schema, dict):
+        raise SchemaError(
+            f"schema {where}: must be a JSON object (got "
+            f"{_top_level_type(schema)})")
+    for key in schema:
+        if key not in ("required", "types"):
+            raise SchemaError(
+                f"schema {where}: unknown key {key!r} (expected "
+                f'"required" and/or "types")')
+    if "required" in schema:
+        required = schema["required"]
+        if (not isinstance(required, list)
+                or not all(isinstance(k, str) for k in required)):
+            raise SchemaError(
+                f"schema {where}: \"required\" must be a list of key "
+                f"names (got {required!r})")
+    if "types" in schema:
+        types = schema["types"]
+        if not isinstance(types, dict):
+            raise SchemaError(
+                f"schema {where}: \"types\" must be an object mapping "
+                f"keys to type specs (got {types!r})")
+        for key, spec in types.items():
+            _validate_type_spec(spec, f"{where} types.{key}")
+
+
+def load_schema_file(path):
+    """Read and validate a --validate-schema-lite schema file.
+
+    Raises SchemaError (naming the file) when it cannot be read, is
+    not valid JSON, or is malformed — all usage errors, exit 2. A
+    leading UTF-8 BOM is stripped, like the input document.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except OSError as exc:
+        raise SchemaError(f"cannot read schema file {path}: {exc}")
+    except UnicodeDecodeError as exc:
+        raise SchemaError(
+            f"cannot read schema file {path}: invalid UTF-8: {exc}")
+    if raw.startswith("\ufeff"):
+        raw = raw[1:]
+    try:
+        schema = json.loads(raw, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise SchemaError(f"schema file {path}: invalid JSON: {exc}")
+    _validate_schema(schema)
+    return schema
+
+
+def _check_value(value, spec, path):
+    """Return violation strings for *value* against one type *spec*.
+
+    A plain type name checks the JSON type ("number" is int/float but
+    not bool; "integer" is int but not bool — JSON true is not a
+    number here, matching --diff's bool-vs-int care). A nested schema
+    dict requires an object and validates it recursively; {"items":
+    <spec>} requires an array and checks every element. "any" always
+    passes.
+    """
+    if isinstance(spec, str):
+        if spec == "any":
+            return []
+        if spec == "string" and isinstance(value, str):
+            return []
+        if (spec == "number" and isinstance(value, (int, float))
+                and not isinstance(value, bool)):
+            return []
+        if (spec == "integer" and isinstance(value, int)
+                and not isinstance(value, bool)):
+            return []
+        if spec == "boolean" and isinstance(value, bool):
+            return []
+        if spec == "array" and isinstance(value, list):
+            return []
+        if spec == "object" and isinstance(value, dict):
+            return []
+        if spec == "null" and value is None:
+            return []
+        return [f"{path}: expected {spec}, got {_top_level_type(value)}"]
+    if "items" in spec:
+        if not isinstance(value, list):
+            return [f"{path}: expected array, got "
+                    f"{_top_level_type(value)}"]
+        violations = []
+        for i, item in enumerate(value):
+            violations.extend(
+                _check_value(item, spec["items"], f"{path}[{i}]"))
+        return violations
+    # A nested schema: the value must be an object, then it is
+    # validated recursively; a non-object is one violation, not a
+    # cascade of missing-key complaints about the wrong type.
+    if not isinstance(value, dict):
+        return [f"{path}: expected object, got {_top_level_type(value)}"]
+    return validate_against_schema(value, spec, path)
+
+
+def validate_against_schema(data, schema, path="$"):
+    """Return violation strings for *data* against *schema*.
+
+    "required" keys must be present; "types" entries are checked only
+    when the key is present (an absent optional key is not a
+    violation). A schema with required/types only makes sense for an
+    object, so a non-object document is a single violation. An empty
+    schema ({} or one with neither key) accepts any document.
+    """
+    if "required" in schema or "types" in schema:
+        if not isinstance(data, dict):
+            return [f"{path}: expected object, got "
+                    f"{_top_level_type(data)}"]
+    violations = []
+    for key in schema.get("required", []):
+        if key not in data:
+            violations.append(f"{path}.{key}: missing required key")
+    for key, spec in schema.get("types", {}).items():
+        if key in data:
+            violations.extend(
+                _check_value(data[key], spec, f"{path}.{key}"))
+    return violations
 
 
 def _json_equal(old, new):
@@ -730,13 +939,17 @@ def compute_stats(data, size_bytes):
     }
 
 
-def process_jsonl(raw, args, query_tokens=None, out_lines=None):
+def process_jsonl(raw, args, query_tokens=None, out_lines=None,
+                  schema=None):
     """Process JSON Lines input.
 
     Blank lines are skipped. Each non-blank line is parsed on its own;
     a bad line is reported on stderr with its line number and does not
     stop the rest of the file. With --query, a line whose document does
-    not resolve the path is reported the same way. Returns 0 if every
+    not resolve the path is reported the same way. With *schema* given
+    (--validate-schema-lite), each line is validated instead of
+    printed: a valid line prints nothing (like --check) and a line with
+    violations is reported per violation on stderr. Returns 0 if every
     line was valid, else 1.
 
     Formatted lines are printed to stdout, unless *out_lines* is given
@@ -776,6 +989,17 @@ def process_jsonl(raw, args, query_tokens=None, out_lines=None):
                 print(f"error: line {lineno}: {exc}", file=sys.stderr)
                 had_error = True
                 continue
+        if schema is not None:
+            # Schema mode prints nothing for a valid line (like
+            # --check); violations are reported per line on stderr
+            # and the rest of the file still processes.
+            violations = validate_against_schema(data, schema)
+            for violation in violations:
+                print(f"error: line {lineno}: {violation}",
+                      file=sys.stderr)
+            if violations:
+                had_error = True
+            continue
         if args.flatten:
             try:
                 data = flatten_json(data)
@@ -919,6 +1143,41 @@ def main(argv=None):
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+    schema = None
+    if args.validate_schema_lite is not None:
+        # Schema validation prints its own verdict, not formatted
+        # JSON, so the output-shaping flags and the other report modes
+        # would be silently ignored if allowed — reject them, the
+        # same way --diff rejects its own conflicts below.
+        conflicts = []
+        if args.diff is not None:
+            conflicts.append("--diff")
+        if args.check:
+            conflicts.append("--check")
+        if args.stats:
+            conflicts.append("--stats")
+        if args.flatten:
+            conflicts.append("--flatten")
+        if args.in_place:
+            conflicts.append("--in-place")
+        if args.minify:
+            conflicts.append("--minify")
+        if args.sort_keys:
+            conflicts.append("--sort-keys")
+        if args.indent != 2:
+            conflicts.append("--indent")
+        if conflicts:
+            print(f"error: --validate-schema-lite cannot be combined "
+                  f"with {', '.join(conflicts)} (it prints its own "
+                  f"validation verdict, not formatted JSON)",
+                  file=sys.stderr)
+            return 2
+        try:
+            schema = load_schema_file(args.validate_schema_lite)
+        except SchemaError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
     if args.diff is not None:
         if args.input is not None:
             print("error: --diff takes two files; do not also pass FILE",
@@ -1025,14 +1284,15 @@ def main(argv=None):
             # An empty/blank-only stream is a valid stream with zero documents.
             if args.in_place:
                 out_lines: list[str] = []
-                code = process_jsonl(raw, args, query_tokens, out_lines)
+                code = process_jsonl(raw, args, query_tokens, out_lines,
+                                     schema=schema)
                 if code == 0:
                     # Only rewrite when every line was valid; a bad line
                     # leaves the file untouched rather than half-rewritten.
                     _write_in_place(args.input,
                                     "".join(line + "\n" for line in out_lines))
                 return code
-            return process_jsonl(raw, args, query_tokens)
+            return process_jsonl(raw, args, query_tokens, schema=schema)
 
         if not raw.strip():
             print("error: invalid JSON: empty input", file=sys.stderr)
@@ -1072,6 +1332,17 @@ def main(argv=None):
             print("error: invalid JSON: document is nested too deeply",
                   file=sys.stderr)
             return 1
+
+    if schema is not None:
+        violations = validate_against_schema(data, schema)
+        if not violations:
+            print("valid")
+            return 0
+        for violation in violations:
+            print(violation)
+        n = len(violations)
+        print(f"# {n} violation{'s' if n != 1 else ''}", file=sys.stderr)
+        return 1
 
     if args.check:
         return 0

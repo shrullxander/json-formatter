@@ -790,6 +790,20 @@ class TestMerge(unittest.TestCase):
         merged["xs"].append(4)
         self.assertEqual(base, {"a": {"x": 1}, "xs": [1, 2]})
 
+    def test_deep_merge_result_is_detached_for_base_only_keys(self):
+        # Regression (v1.10.0): values that came only from the base
+        # were shared by reference with the merged result, so mutating
+        # the result mutated the base input. Only overridden keys were
+        # detached; a key the override never touches was aliased.
+        base = {"a": {"x": 1}, "xs": [1, 2]}
+        override = {"b": 2}
+        merged = jf.deep_merge(base, override)
+        self.assertEqual(merged, {"a": {"x": 1}, "xs": [1, 2], "b": 2})
+        merged["a"]["x"] = 99
+        merged["xs"].append(3)
+        self.assertEqual(base, {"a": {"x": 1}, "xs": [1, 2]})
+        self.assertEqual(override, {"b": 2})
+
     def test_cli_basic_merge_later_file_wins(self):
         a = self._write("a.json", {"a": 1, "b": 2})
         b = self._write("b.json", {"b": 20, "c": 3})
@@ -932,6 +946,233 @@ class TestFlattenEmptyKey(unittest.TestCase):
         code, out, err = run_cli("--flatten", stdin='{"": {"a": 1}}')
         self.assertEqual(code, 0, msg=err)
         self.assertEqual(json.loads(out), {".a": 1})
+
+
+class TestValidateSchemaLite(unittest.TestCase):
+    """--validate-schema-lite (v1.10.0): tiny schema validation."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _schema(self, schema):
+        path = Path(self.tmp.name) / "schema.json"
+        path.write_text(json.dumps(schema), encoding="utf-8")
+        return str(path)
+
+    def _validate(self, doc, schema):
+        return run_cli("--validate-schema-lite", self._schema(schema),
+                       stdin=doc)
+
+    def test_valid_document_prints_valid(self):
+        code, out, err = self._validate(
+            '{"name": "ada", "age": 36, "admin": false}',
+            {"required": ["name", "age"],
+             "types": {"name": "string", "age": "integer",
+                       "admin": "boolean"}})
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "valid")
+        self.assertEqual(err, "")
+
+    def test_missing_required_key(self):
+        code, out, err = self._validate(
+            '{"age": 36}', {"required": ["name", "age"]})
+        self.assertEqual(code, 1)
+        self.assertIn("$.name: missing required key", out)
+        self.assertNotIn("$.age", out)
+        self.assertIn("1 violation", err)
+
+    def test_wrong_type(self):
+        code, out, _ = self._validate(
+            '{"age": "36"}', {"types": {"age": "integer"}})
+        self.assertEqual(code, 1)
+        self.assertIn("$.age: expected integer, got string", out)
+
+    def test_bool_is_not_a_number(self):
+        # JSON true is not a number — same care as --diff's bool/int split.
+        for spec in ("integer", "number"):
+            code, out, _ = self._validate(
+                '{"a": true}', {"types": {"a": spec}})
+            self.assertEqual(code, 1, msg=spec)
+            self.assertIn(f"$.a: expected {spec}, got boolean", out)
+
+    def test_number_accepts_int_and_float(self):
+        for value in ("1", "1.5"):
+            code, out, _ = self._validate(
+                '{"a": %s}' % value, {"types": {"a": "number"}})
+            self.assertEqual(code, 0, msg=value)
+            self.assertEqual(out.strip(), "valid")
+
+    def test_absent_optional_key_is_fine(self):
+        code, out, _ = self._validate(
+            '{"a": 1}', {"types": {"b": "string"}})
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "valid")
+
+    def test_any_accepts_everything(self):
+        for value in ('1', '"x"', 'true', 'null', '[1]', '{"k": 1}'):
+            code, out, _ = self._validate(
+                '{"a": %s}' % value, {"types": {"a": "any"}})
+            self.assertEqual(code, 0, msg=value)
+
+    def test_non_object_document(self):
+        code, out, _ = self._validate(
+            '[1, 2]', {"required": ["a"]})
+        self.assertEqual(code, 1)
+        self.assertIn("$: expected object, got array", out)
+
+    def test_nested_schema(self):
+        schema = {"types": {"address": {"required": ["city"],
+                                        "types": {"city": "string",
+                                                  "zip": "string"}}}}
+        code, out, _ = self._validate(
+            '{"address": {"city": "Springfield", "zip": "12345"}}',
+            schema)
+        self.assertEqual(code, 0)
+        code, out, _ = self._validate(
+            '{"address": {"zip": 12345}}', schema)
+        self.assertEqual(code, 1)
+        self.assertIn("$.address.city: missing required key", out)
+        self.assertIn("$.address.zip: expected string, got number", out)
+        code, out, _ = self._validate(
+            '{"address": "nowhere"}', schema)
+        self.assertEqual(code, 1)
+        self.assertIn("$.address: expected object, got string", out)
+
+    def test_items_type(self):
+        schema = {"types": {"tags": {"items": "string"}}}
+        code, out, _ = self._validate('{"tags": ["a", "b"]}', schema)
+        self.assertEqual(code, 0)
+        code, out, _ = self._validate('{"tags": ["a", 1]}', schema)
+        self.assertEqual(code, 1)
+        self.assertIn("$.tags[1]: expected string, got number", out)
+        code, out, _ = self._validate('{"tags": "a"}', schema)
+        self.assertEqual(code, 1)
+        self.assertIn("$.tags: expected array, got string", out)
+
+    def test_empty_schema_accepts_anything(self):
+        for doc in ('{"a": 1}', '[1]', '"x"', '5'):
+            code, out, _ = self._validate(doc, {})
+            self.assertEqual(code, 0, msg=doc)
+
+    def test_invalid_json_still_exit_1(self):
+        code, out, err = self._validate('{bad', {"required": ["a"]})
+        self.assertEqual(code, 1)
+        self.assertIn("invalid JSON", err)
+        self.assertEqual(out, "")
+
+    def test_schema_file_problems_are_usage_errors(self):
+        # Missing file.
+        code, _, err = run_cli("--validate-schema-lite",
+                               "/nonexistent/s.json", stdin='{"a": 1}')
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read schema file", err)
+        # Invalid JSON in the schema.
+        bad = Path(self.tmp.name) / "bad.json"
+        bad.write_text("{not json", encoding="utf-8")
+        code, _, err = run_cli("--validate-schema-lite", str(bad),
+                               stdin='{"a": 1}')
+        self.assertEqual(code, 2)
+        self.assertIn("invalid JSON", err)
+        # Malformed schema shapes.
+        for schema in ({"required": "name"},
+                       {"required": [1]},
+                       {"types": ["string"]},
+                       {"types": {"a": "date"}},
+                       {"types": {"a": {"items": "date"}}},
+                       {"types": {"a": {}}},
+                       {"types": {"a": {"items": "string",
+                                        "required": []}}},
+                       {"bogus": True},
+                       ["not", "an", "object"]):
+            path = self._schema(schema)
+            code, _, err = run_cli("--validate-schema-lite", path,
+                                   stdin='{"a": 1}')
+            self.assertEqual(code, 2, msg=schema)
+            self.assertIn("schema", err)
+
+    def test_conflicts(self):
+        schema = self._schema({"required": ["a"]})
+        for extra in (["--check"], ["--stats"], ["--flatten"],
+                      ["--minify"], ["--sort-keys"], ["--indent", "4"]):
+            code, _, err = run_cli("--validate-schema-lite", schema,
+                                   *extra, stdin='{"a": 1}')
+            self.assertEqual(code, 2, msg=extra)
+            self.assertIn("--validate-schema-lite cannot be combined "
+                          "with", err)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "data.json"
+            p.write_text('{"a": 1}', encoding="utf-8")
+            code, _, err = run_cli(str(p), "--validate-schema-lite",
+                                   schema, "--in-place")
+            self.assertEqual(code, 2)
+            self.assertIn("--validate-schema-lite cannot be combined "
+                          "with --in-place", err)
+            self.assertEqual(p.read_text(encoding="utf-8"), '{"a": 1}')
+            a = _write_json(d, "old.json", {"a": 1})
+            b = _write_json(d, "new.json", {"a": 1})
+            code, _, err = run_cli("--diff", a, b,
+                                   "--validate-schema-lite", schema)
+            self.assertEqual(code, 2)
+            self.assertIn("--validate-schema-lite cannot be combined "
+                          "with --diff", err)
+
+    def test_composes_with_query(self):
+        schema = self._schema({"required": ["b"],
+                               "types": {"b": "integer"}})
+        code, out, _ = run_cli("--validate-schema-lite", schema,
+                               "--query", "a", stdin='{"a": {"b": 2}}')
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "valid")
+        code, out, _ = run_cli("--validate-schema-lite", schema,
+                               "--query", "a", stdin='{"a": {"b": "x"}}')
+        self.assertEqual(code, 1)
+        self.assertIn("$.b: expected integer, got string", out)
+
+    def test_composes_with_jsonl(self):
+        schema = self._schema({"required": ["a"],
+                               "types": {"a": "integer"}})
+        code, out, err = run_cli("--validate-schema-lite", schema,
+                                 "--jsonl",
+                                 stdin='{"a": 1}\n{"b": 2}\n{"a": "x"}\n')
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("error: line 2: $.a: missing required key", err)
+        self.assertIn("error: line 3: $.a: expected integer, got string",
+                      err)
+
+    def test_composes_with_merge(self):
+        a = _write_json(self.tmp.name, "a.json", {"a": 1})
+        b = _write_json(self.tmp.name, "b.json", {"b": "x"})
+        schema = self._schema({"required": ["a", "b"],
+                               "types": {"b": "string"}})
+        code, out, _ = run_cli("--merge", a, b, "--validate-schema-lite",
+                               schema)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "valid")
+
+    def test_unit_validate_against_schema(self):
+        self.assertEqual(jf.validate_against_schema(
+            {"a": 1}, {"required": ["a"], "types": {"a": "integer"}}), [])
+        self.assertEqual(jf.validate_against_schema(
+            {"a": "x"}, {"types": {"a": "integer"}}),
+            ["$.a: expected integer, got string"])
+
+    def test_unit_schema_structure_validation(self):
+        with self.assertRaisesRegex(jf.SchemaError, "unknown type"):
+            jf._validate_schema({"types": {"a": "date"}})
+        with self.assertRaisesRegex(jf.SchemaError, "unknown key"):
+            jf._validate_schema({"bogus": True})
+        with self.assertRaisesRegex(jf.SchemaError, "must be a list"):
+            jf._validate_schema({"required": "a"})
+        # Nested and items specs validate recursively.
+        jf._validate_schema({"types": {"a": {"items": "string"},
+                                     "b": {"required": ["x"]}}})
+        with self.assertRaisesRegex(jf.SchemaError, "invalid type spec"):
+            jf._validate_schema({"types": {"a": {"items": "string",
+                                                 "required": []}}})
 
 
 if __name__ == "__main__":

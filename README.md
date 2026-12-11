@@ -104,6 +104,16 @@ python json_formatter.py --merge base.json override.json
 python json_formatter.py --merge defaults.json env.json user.json --sort-keys
 # (later files win on scalar conflicts; nested objects merge
 # recursively; lists are replaced, not concatenated)
+
+# Validate against a small schema file (required keys + types)
+cat > schema.json <<'EOF'
+{"required": ["name", "age"], "types": {"name": "string", "age": "integer"}}
+EOF
+echo '{"name": "ada", "age": 36}' | python json_formatter.py --validate-schema-lite schema.json
+# valid
+echo '{"name": "ada"}' | python json_formatter.py --validate-schema-lite schema.json
+# $.age: missing required key
+# (exit 1; "# 1 violation" goes to stderr)
 ```
 
 ## In-place editing (`--in-place`)
@@ -302,8 +312,14 @@ python json_formatter.py --merge base.json override.json
   (whose summary describes the merged document; `size_bytes` is the
   byte length of the merged value serialized as compact JSON),
   `--query` (which runs against the merged result), `--check`,
-  `--tolerant`, `--dup-keys`, and `--flatten`. It cannot be combined
-  with `--jsonl`, `--diff`, or `--in-place` (exit 2).
+  `--tolerant`, `--dup-keys`, `--flatten`, and
+  `--validate-schema-lite` (which validates the merged document). It
+  cannot be combined with `--jsonl`, `--diff`, or `--in-place`
+  (exit 2).
+- **(v1.10.0 fix)** Values that came only from the base file used to
+  be shared by reference with the merged result, so mutating the
+  result mutated the input; the merged result now fully owns its
+  structure.
 
 ## Flattening (`--flatten`)
 
@@ -324,13 +340,72 @@ top level). It composes with `--query`
 then describes the flattened value); it cannot be combined with
 `--diff`.
 
+## Validating against a small schema (`--validate-schema-lite`) (v1.10.0)
+
+`--validate-schema-lite SCHEMA.json` checks the document against a
+tiny schema file — required keys plus per-key types — and prints
+either `valid` (exit 0) or one violation per line (exit 1, with a
+`# N violation(s)` count on stderr). The schema is a JSON object:
+
+```json
+{
+  "required": ["name", "age"],
+  "types": {
+    "name": "string",
+    "age": "integer",
+    "score": "number",
+    "admin": "boolean",
+    "tags": {"items": "string"},
+    "address": {
+      "required": ["city"],
+      "types": {"city": "string", "zip": "string"}
+    }
+  }
+}
+```
+
+| Type | Meaning |
+|------|---------|
+| `string`, `boolean`, `array`, `object`, `null` | the matching JSON type |
+| `number` | int or float — but not a boolean (`true` is not a number here, same care as `--diff`'s bool/int split) |
+| `integer` | int — but not a boolean |
+| `any` | always passes |
+| `{"items": <type>}` | value must be an array and every element must match `<type>` |
+| `{"required": [...], "types": {...}}` | value must be an object, validated against that nested schema |
+
+Rules:
+
+- **`required` keys must be present.** A `types` entry is only checked
+  when the key is present — an absent optional key is not a violation.
+- **A schema with `required`/`types` needs an object document.** A
+  scalar or array document is a single violation
+  (`$: expected object, got array`), not a cascade of missing keys.
+- **A non-object value against a nested schema is one violation**
+  (`$.address: expected object, got string`).
+- **The schema file itself is validated first.** An unknown type name,
+  an unknown top-level key, a `required` that is not a list of strings,
+  or a malformed type spec is a usage error (exit 2) naming the
+  problem — a typo'd schema fails fast instead of silently passing
+  documents. A missing, unreadable, or invalid-JSON schema file is
+  also exit 2.
+- **It composes with `--query`** (the extracted value is validated),
+  **`--jsonl`** (each line is validated; a valid line prints nothing,
+  violations are reported per line on stderr with the line number, and
+  the rest still process), **`--merge`** (the merged document is
+  validated), `--tolerant`, and `--dup-keys`. It cannot be combined
+  with `--diff`, `--check`, `--stats`, `--flatten`, `--in-place`,
+  `--minify`, `--sort-keys`, or a non-default `--indent` (exit 2) —
+  schema mode prints its own verdict, not formatted JSON, so those
+  flags would be silently ignored, the same reason `--diff` rejects
+  them.
+
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
-| 0 | Success (or valid JSON with `--check`; identical documents with `--diff`) |
-| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve; also documents that differ with `--diff`; also a `--flatten` key collision |
-| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE, `--diff` combined with `--query`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`, `--merge` with fewer than two files or combined with `--jsonl`/`--diff`/`--in-place`, or a `--merge` input whose top level is not a JSON object) |
+| 0 | Success (or valid JSON with `--check`; identical documents with `--diff`; a document passing `--validate-schema-lite`, which prints `valid`) |
+| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve; also documents that differ with `--diff`; also a `--flatten` key collision; also a document that violates `--validate-schema-lite` |
+| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE, `--diff` combined with `--query`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`, `--merge` with fewer than two files or combined with `--jsonl`/`--diff`/`--in-place`, a `--merge` input whose top level is not a JSON object, a `--validate-schema-lite` conflict, or a missing/invalid/malformed schema file) |
 
 Invalid JSON produces a clean one-line error on stderr, e.g.:
 
