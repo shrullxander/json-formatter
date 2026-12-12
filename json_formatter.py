@@ -13,6 +13,7 @@ Usage:
     python json_formatter.py --merge base.json override.json
     python json_formatter.py --diff OLD.json NEW.json
     python json_formatter.py FILE --validate-schema-lite SCHEMA.json
+    python json_formatter.py [FILE] --color
 
 If FILE is omitted, JSON is read from stdin. Output goes to stdout.
 
@@ -122,10 +123,24 @@ print nothing), --merge (the merged document is validated),
 a non-default --indent. A missing, unreadable, invalid, or
 malformed schema file is a usage error (exit 2) naming the file.
 
+With --color, the formatted JSON printed to stdout is syntax-highlighted
+with ANSI escapes (keys, string values, numbers, booleans, and null each
+get their own colour; stripping the escapes yields exactly the plain
+output). Colour is opt-in only: without the flag the output is never
+coloured, even on a terminal, and with the flag it is coloured even when
+stdout is a pipe (so ``--color | less -R`` works) — except that the
+NO_COLOR environment variable, set to any value including empty,
+disables it, per the NO_COLOR convention. It composes with --minify,
+--sort-keys, --indent, --jsonl, --query, --flatten and --merge; it
+cannot be combined with --check, --stats, --diff, --in-place or
+--validate-schema-lite (exit 2), since those do not print formatted
+JSON to stdout and colour would either be silently ignored or, worse,
+written into the file by --in-place.
+
 Exit codes:
     0  success (or valid JSON with --check; identical documents with --diff; a document passing --validate-schema-lite)
     1  invalid JSON / unreadable input (in --jsonl mode: at least one line invalid); also a document that violates --validate-schema-lite
-    2  argument error (argparse default); also a --merge input whose top level is not a JSON object, fewer than two --merge files, a --merge/--diff/--in-place conflict, a --validate-schema-lite conflict, or a missing/invalid/malformed schema file
+    2  argument error (argparse default); also a --merge input whose top level is not a JSON object, fewer than two --merge files, a --merge/--diff/--in-place conflict, a --validate-schema-lite conflict, a --color conflict, or a missing/invalid/malformed schema file
 """
 
 import argparse
@@ -136,7 +151,7 @@ import signal
 import sys
 import tempfile
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 # Die quietly with SIGPIPE (exit 141) when downstream closes the pipe,
 # like a normal Unix tool, instead of a BrokenPipeError traceback.
@@ -262,6 +277,17 @@ def parse_args(argv=None):
              "--tolerant and --dup-keys; cannot be combined with "
              "--diff, --check, --stats, --flatten, --in-place, "
              "--minify, --sort-keys or a non-default --indent",
+    )
+    parser.add_argument(
+        "--color",
+        action="store_true",
+        help="syntax-highlight the formatted JSON on stdout with ANSI "
+             "escapes (keys, strings, numbers, booleans, null); forces "
+             "colour even when stdout is a pipe, but the NO_COLOR "
+             "environment variable (any value, even empty) disables "
+             "it; without this flag output is never coloured; cannot "
+             "be combined with --check, --stats, --diff, --in-place "
+             "or --validate-schema-lite",
     )
     return parser.parse_args(argv)
 
@@ -823,9 +849,31 @@ def _json_equal(old, new):
     return type(old) is type(new) and old == new
 
 
+def _escape_lone_surrogates(text):
+    """Escape lone UTF-16 surrogates in serialized JSON as ``\\uXXXX``.
+
+    ``json.loads`` accepts a lone surrogate escape (``"\\ud800"``) and
+    produces a Python string holding that code point, but it is not
+    encodable as UTF-8: with ``ensure_ascii=False`` the output used to
+    crash with an uncaught UnicodeEncodeError traceback on print (and
+    on the --in-place file write). A valid astral character is a
+    single Python code point, never a surrogate, so every code point
+    in D800-DFFF in serialized output is a lone surrogate; writing it
+    back as its ``\\uXXXX`` escape keeps the output valid, encodable
+    JSON that round-trips to the same value, while real non-ASCII
+    text stays unescaped as before.
+    """
+    if not any("\ud800" <= ch <= "\udfff" for ch in text):
+        return text
+    return "".join(
+        f"\\u{ord(ch):04x}" if "\ud800" <= ch <= "\udfff" else ch
+        for ch in text)
+
+
 def _diff_value(value):
     """One value rendered compactly for a diff line (truncated if long)."""
-    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    text = _escape_lone_surrogates(
+        json.dumps(value, ensure_ascii=False, sort_keys=True))
     if len(text) > 120:
         text = text[:117] + "..."
     return text
@@ -868,10 +916,94 @@ def diff_json(old, new, path="$"):
 def format_json(data, args):
     """Serialize one parsed JSON value according to the formatting flags."""
     if args.minify:
-        return json.dumps(data, ensure_ascii=False, sort_keys=args.sort_keys,
+        text = json.dumps(data, ensure_ascii=False,
+                          sort_keys=args.sort_keys,
                           separators=(",", ":"))
-    return json.dumps(data, ensure_ascii=False, sort_keys=args.sort_keys,
-                      indent=args.indent)
+    else:
+        text = json.dumps(data, ensure_ascii=False,
+                          sort_keys=args.sort_keys, indent=args.indent)
+    return _escape_lone_surrogates(text)
+
+
+# ANSI colours for --color, one per token kind.
+_COLORS = {
+    "key": "\x1b[36m",      # cyan
+    "string": "\x1b[32m",   # green
+    "number": "\x1b[33m",   # yellow
+    "boolean": "\x1b[35m",  # magenta
+    "null": "\x1b[90m",     # bright black / grey
+}
+_COLOR_RESET = "\x1b[0m"
+
+
+def colorize_json(text):
+    """Wrap the tokens of formatted JSON *text* in ANSI colour escapes.
+
+    Keys, string values, numbers, booleans, and null each get their
+    own colour; punctuation and whitespace are left plain. The scan
+    tracks string state (backslash escapes included), so braces,
+    colons, or digits inside a string are never mistaken for syntax,
+    and a string is coloured as a key only when the next
+    non-whitespace character is ``:``. Stripping the escapes yields
+    exactly the input text.
+    """
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            k = j
+            while k < n and text[k] in " \t\r\n":
+                k += 1
+            kind = "key" if k < n and text[k] == ":" else "string"
+            out.append(_COLORS[kind] + text[i:j] + _COLOR_RESET)
+            i = j
+            continue
+        if ch == "-" or ch.isdigit():
+            j = i
+            while j < n and text[j] in "-+0123456789.eE":
+                j += 1
+            out.append(_COLORS["number"] + text[i:j] + _COLOR_RESET)
+            i = j
+            continue
+        if ch.isalpha():
+            j = i
+            while j < n and text[j].isalpha():
+                j += 1
+            word = text[i:j]
+            kind = "null" if word == "null" else "boolean"
+            out.append(_COLORS[kind] + word + _COLOR_RESET)
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def color_enabled(args):
+    """Whether --color output should actually be coloured.
+
+    Colour is opt-in: only an explicit --color enables it (never
+    merely because stdout is a terminal), and --color forces it even
+    when stdout is a pipe. The one override is NO_COLOR: set to any
+    value, including empty, it disables colour, per the NO_COLOR
+    convention (https://no-color.org).
+    """
+    return bool(getattr(args, "color", False)) and "NO_COLOR" not in os.environ
+
+
+def maybe_colorize(text, args):
+    """Colour *text* when --color is in effect, else return it plain."""
+    return colorize_json(text) if color_enabled(args) else text
 
 
 def _top_level_type(data):
@@ -1015,9 +1147,9 @@ def process_jsonl(raw, args, query_tokens=None, out_lines=None,
         if args.stats:
             try:
                 if query_tokens is not None:
-                    size = len(json.dumps(
+                    size = len(_escape_lone_surrogates(json.dumps(
                         data, ensure_ascii=False,
-                        separators=(",", ":")).encode("utf-8"))
+                        separators=(",", ":"))).encode("utf-8"))
                 else:
                     size = len(line.encode("utf-8"))
                 stats = compute_stats(data, size)
@@ -1051,7 +1183,7 @@ def process_jsonl(raw, args, query_tokens=None, out_lines=None,
             if out_lines is not None:
                 out_lines.append(text)
             else:
-                print(text)
+                print(maybe_colorize(text, args))
     return 1 if had_error else 0
 
 
@@ -1134,6 +1266,29 @@ def main(argv=None):
     if args.indent < 0:
         print("error: --indent must be >= 0", file=sys.stderr)
         return 2
+
+    if args.color:
+        # --color only colourizes formatted JSON printed to stdout.
+        # The modes below print something else (or nothing, or write
+        # the file), so combining them would silently ignore the flag
+        # — or, with --in-place, bake ANSI escapes into the file.
+        # Reject the combination, like the other mode conflicts.
+        conflicts = []
+        if args.check:
+            conflicts.append("--check")
+        if args.stats:
+            conflicts.append("--stats")
+        if args.diff is not None:
+            conflicts.append("--diff")
+        if args.in_place:
+            conflicts.append("--in-place")
+        if args.validate_schema_lite is not None:
+            conflicts.append("--validate-schema-lite")
+        if conflicts:
+            print(f"error: --color cannot be combined with "
+                  f"{', '.join(conflicts)} (they do not print "
+                  f"formatted JSON to stdout)", file=sys.stderr)
+            return 2
 
     query_tokens = None
     if args.query is not None:
@@ -1351,8 +1506,9 @@ def main(argv=None):
         if query_tokens is not None or args.merge is not None:
             # The summary describes the extracted/merged value; its size
             # is the byte length of that value serialized as compact JSON.
-            size = len(json.dumps(data, ensure_ascii=False,
-                                  separators=(",", ":")).encode("utf-8"))
+            size = len(_escape_lone_surrogates(json.dumps(
+                data, ensure_ascii=False,
+                separators=(",", ":"))).encode("utf-8"))
         else:
             size = len(raw.encode("utf-8"))
         try:
@@ -1376,7 +1532,7 @@ def main(argv=None):
     if args.in_place:
         _write_in_place(args.input, text + "\n")
     else:
-        print(text)
+        print(maybe_colorize(text, args))
     return 0
 
 

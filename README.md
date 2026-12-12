@@ -28,6 +28,10 @@ python json_formatter.py data.json --indent 4
 # Combine flags
 cat data.json | python json_formatter.py --minify --sort-keys
 
+# Syntax-highlighted output (ANSI colours; NO_COLOR disables)
+python json_formatter.py data.json --color
+python json_formatter.py data.json --color | less -R
+
 # Validate only (no output; exit 0 = valid, 1 = invalid)
 python json_formatter.py data.json --check
 echo '{"a": 1}' | python json_formatter.py --check && echo OK
@@ -399,13 +403,40 @@ Rules:
   flags would be silently ignored, the same reason `--diff` rejects
   them.
 
+## Colour output (`--color`) (v1.11.0)
+
+`--color` syntax-highlights the formatted JSON printed to stdout with ANSI
+escapes: keys cyan, string values green, numbers yellow, booleans magenta,
+`null` grey; punctuation and whitespace stay plain. Stripping the escapes
+gives exactly the plain output, and text inside strings (colons, braces,
+digits) is never mistaken for syntax.
+
+- **Opt-in only.** Without the flag the output is never coloured, even on
+  a terminal — scripts and pipes see exactly what they saw before.
+- **`--color` forces colour**, even when stdout is a pipe, so
+  `--color | less -R` works.
+- **`NO_COLOR` wins.** If the `NO_COLOR` environment variable is set — to
+  any value, including empty, per the [NO_COLOR convention](https://no-color.org)
+  — colour is disabled even with `--color`.
+- It composes with `--minify`, `--sort-keys`, `--indent`, `--jsonl`
+  (each document is coloured), `--query`, `--flatten`, and `--merge`.
+- It cannot be combined with `--check`, `--stats`, `--diff`,
+  `--in-place`, or `--validate-schema-lite` (exit 2): those do not print
+  formatted JSON to stdout, so colour would be silently ignored — or, with
+  `--in-place`, baked into the file.
+
+A lone surrogate escape in the input (`"\ud800"`, which Python's parser
+accepts but UTF-8 cannot encode) no longer crashes the tool with a
+traceback (v1.11.0 fix): it is written back as its `\ud800` escape, while
+real non-ASCII text stays unescaped.
+
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0 | Success (or valid JSON with `--check`; identical documents with `--diff`; a document passing `--validate-schema-lite`, which prints `valid`) |
 | 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve; also documents that differ with `--diff`; also a `--flatten` key collision; also a document that violates `--validate-schema-lite` |
-| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE, `--diff` combined with `--query`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`, `--merge` with fewer than two files or combined with `--jsonl`/`--diff`/`--in-place`, a `--merge` input whose top level is not a JSON object, a `--validate-schema-lite` conflict, or a missing/invalid/malformed schema file) |
+| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE, `--diff` combined with `--query`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`, `--merge` with fewer than two files or combined with `--jsonl`/`--diff`/`--in-place`, a `--merge` input whose top level is not a JSON object, a `--validate-schema-lite` conflict, `--color` combined with `--check`/`--stats`/`--diff`/`--in-place`/`--validate-schema-lite`, or a missing/invalid/malformed schema file) |
 
 Invalid JSON produces a clean one-line error on stderr, e.g.:
 

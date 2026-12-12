@@ -6,6 +6,7 @@ Run:  python3 -m unittest test_json_formatter -v
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,12 +18,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import json_formatter as jf  # noqa: E402
 
 
-def run_cli(*argv, stdin=None):
-    """Run the tool as a subprocess; return (exit_code, stdout, stderr)."""
+def run_cli(*argv, stdin=None, env=None):
+    """Run the tool as a subprocess; return (exit_code, stdout, stderr).
+
+    *env* entries are merged over the current environment; a value of
+    None removes the variable (so NO_COLOR tests are hermetic even if
+    the developer's shell sets it).
+    """
+    full_env = dict(os.environ)
+    full_env.pop("NO_COLOR", None)
+    for key, value in (env or {}).items():
+        if value is None:
+            full_env.pop(key, None)
+        else:
+            full_env[key] = value
     proc = subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parent / "json_formatter.py"),
          *argv],
         input=stdin, capture_output=True, text=True, timeout=30,
+        env=full_env,
     )
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -1173,6 +1187,165 @@ class TestValidateSchemaLite(unittest.TestCase):
         with self.assertRaisesRegex(jf.SchemaError, "invalid type spec"):
             jf._validate_schema({"types": {"a": {"items": "string",
                                                  "required": []}}})
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", text)
+
+
+class TestColor(unittest.TestCase):
+    """--color (v1.11.0): ANSI syntax highlighting, opt-in only."""
+
+    def test_unit_token_colours(self):
+        text = '{\n  "a": "x",\n  "n": -1.5,\n  "b": true,\n  "z": null\n}'
+        coloured = jf.colorize_json(text)
+        self.assertIn('\x1b[36m"a"\x1b[0m', coloured)    # key: cyan
+        self.assertIn('\x1b[32m"x"\x1b[0m', coloured)    # string: green
+        self.assertIn('\x1b[33m-1.5\x1b[0m', coloured)   # number: yellow
+        self.assertIn('\x1b[35mtrue\x1b[0m', coloured)   # boolean: magenta
+        self.assertIn('\x1b[90mnull\x1b[0m', coloured)   # null: grey
+        self.assertEqual(strip_ansi(coloured), text)
+
+    def test_unit_string_contents_are_not_syntax(self):
+        # Colons, braces, digits and keywords inside a string stay part
+        # of that string token; an escaped quote does not end it.
+        text = '{"k:1": "a{b} 42 true \\"q\\"", "arr": ["s", 2]}'
+        coloured = jf.colorize_json(text)
+        self.assertEqual(strip_ansi(coloured), text)
+        self.assertIn('\x1b[36m"k:1"\x1b[0m', coloured)
+        self.assertIn('\x1b[32m"a{b} 42 true \\"q\\""\x1b[0m', coloured)
+        self.assertIn('\x1b[32m"s"\x1b[0m', coloured)  # array string, not key
+        self.assertIn('\x1b[33m2\x1b[0m', coloured)
+
+    def test_cli_color_forces_colour_through_a_pipe(self):
+        # Subprocess stdout is a pipe, not a tty: --color still colours.
+        code, out, err = run_cli("--color", stdin='{"a": 1}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("\x1b[", out)
+        self.assertEqual(json.loads(strip_ansi(out)), {"a": 1})
+
+    def test_cli_no_flag_no_colour(self):
+        code, out, _ = run_cli(stdin='{"a": 1}')
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b[", out)
+
+    def test_cli_no_color_env_disables(self):
+        for value in ("1", ""):  # any value, even empty, disables
+            code, out, err = run_cli("--color", stdin='{"a": 1}',
+                                     env={"NO_COLOR": value})
+            self.assertEqual(code, 0, msg=err)
+            self.assertNotIn("\x1b[", out, msg=repr(value))
+            self.assertEqual(json.loads(out), {"a": 1})
+
+    def test_cli_composes_with_minify_query_jsonl_flatten_merge(self):
+        code, out, err = run_cli("--color", "--minify", "--sort-keys",
+                                 stdin='{"b": [1], "a": "x"}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(strip_ansi(out).strip(), '{"a":"x","b":[1]}')
+        code, out, err = run_cli("--color", "--query", "a",
+                                 stdin='{"a": {"b": 2}}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(strip_ansi(out)), {"b": 2})
+        code, out, err = run_cli("--color", "--jsonl", "--minify",
+                                 stdin='{"a": 1}\n{"b": "x"}\n')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(strip_ansi(out), '{"a":1}\n{"b":"x"}\n')
+        self.assertEqual(out.count("\x1b[36m"), 2)  # one key per line
+        code, out, err = run_cli("--color", "--flatten",
+                                 stdin='{"a": {"b": 1}}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(strip_ansi(out)), {"a.b": 1})
+        with tempfile.TemporaryDirectory() as d:
+            a = _write_json(d, "a.json", {"a": 1})
+            b = _write_json(d, "b.json", {"b": 2})
+            code, out, err = run_cli("--color", "--merge", a, b)
+            self.assertEqual(code, 0, msg=err)
+            self.assertEqual(json.loads(strip_ansi(out)),
+                             {"a": 1, "b": 2})
+
+    def test_cli_conflicts_are_usage_errors(self):
+        for extra in (["--check"], ["--stats"]):
+            code, out, err = run_cli("--color", *extra, stdin='{"a": 1}')
+            self.assertEqual(code, 2, msg=extra)
+            self.assertIn("--color cannot be combined with", err)
+            self.assertEqual(out, "")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "data.json"
+            p.write_text('{"a": 1}', encoding="utf-8")
+            code, _, err = run_cli(str(p), "--color", "--in-place")
+            self.assertEqual(code, 2)
+            self.assertIn("--color cannot be combined with --in-place",
+                          err)
+            # No ANSI escapes were baked into the file.
+            self.assertEqual(p.read_text(encoding="utf-8"), '{"a": 1}')
+            schema = _write_json(d, "schema.json",
+                                 {"required": ["a"]})
+            code, _, err = run_cli("--color", "--validate-schema-lite",
+                                   schema, stdin='{"a": 1}')
+            self.assertEqual(code, 2)
+            self.assertIn("--validate-schema-lite", err)
+            a = _write_json(d, "old.json", {"a": 1})
+            b = _write_json(d, "new.json", {"a": 1})
+            code, _, err = run_cli("--color", "--diff", a, b)
+            self.assertEqual(code, 2)
+            self.assertIn("--color cannot be combined with --diff", err)
+
+
+class TestLoneSurrogates(unittest.TestCase):
+    """Lone surrogate escapes (v1.11.0 fix): ``"\\ud800"`` parses, but
+    the value is not UTF-8 encodable, so printing the formatted output
+    used to crash with an uncaught UnicodeEncodeError traceback. The
+    output now writes the surrogate back as its ``\\uXXXX`` escape."""
+
+    def test_cli_value_and_key_round_trip(self):
+        code, out, err = run_cli(stdin=r'"\ud800"')
+        self.assertEqual(code, 0, msg=err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out.strip(), r'"\ud800"')
+        self.assertEqual(json.loads(out), "\ud800")
+        code, out, err = run_cli("--minify", stdin=r'{"\ud800": 1}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.strip(), r'{"\ud800":1}')
+
+    def test_cli_real_non_ascii_stays_unescaped(self):
+        # Only lone surrogates are escaped; ordinary UTF-8 text and
+        # astral characters keep printing as themselves.
+        code, out, err = run_cli(stdin='{"a": "héllo 😀"}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("héllo 😀", out)
+
+    def test_cli_jsonl_and_in_place(self):
+        code, out, err = run_cli("--jsonl", "--minify",
+                                 stdin='{"a": 1}\n"\\udfff"\n')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out, '{"a":1}\n"\\udfff"\n')
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "data.json"
+            p.write_text(r'{"a": "\ud800"}', encoding="utf-8")
+            code, _, err = run_cli(str(p), "--in-place")
+            self.assertEqual(code, 0, msg=err)
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8")),
+                             {"a": "\ud800"})
+
+    def test_cli_diff_and_stats_do_not_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "old.json"
+            new = Path(d) / "new.json"
+            old.write_text(r'{"a": "\ud800"}', encoding="utf-8")
+            new.write_text(r'{"a": "x"}', encoding="utf-8")
+            code, out, err = run_cli("--diff", str(old), str(new))
+            self.assertEqual(code, 1)
+            self.assertIn(r'~ $.a: "\ud800" -> "x"', out)
+            self.assertNotIn("Traceback", err)
+        # --stats sizes the extracted value by encoding it: same crash.
+        code, out, err = run_cli("--query", "a", "--stats",
+                                 stdin=r'{"a": "\ud800"}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out)["size_bytes"],
+                         len(r'"\ud800"'))
 
 
 if __name__ == "__main__":
