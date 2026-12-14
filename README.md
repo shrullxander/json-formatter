@@ -52,6 +52,20 @@ echo '{"a": 1}' | python json_formatter.py --query a
 echo '{"a": {"b": 2}}' | python json_formatter.py --query a.b --minify
 # 2
 
+# Select several key paths at once, keeping their structure
+echo '{"user": {"name": "ada", "age": 36, "pw": "x"}, "city": "Paris"}' | python json_formatter.py --pick user.name --pick user.age --pick city
+# {
+#   "user": {
+#     "name": "ada",
+#     "age": 36
+#   },
+#   "city": "Paris"
+# }
+
+# Remove several key paths at once (the inverse of --pick)
+echo '{"user": {"name": "ada", "pw": "x"}, "city": "Paris", "xs": [10, 20, 30]}' | python json_formatter.py --omit user.pw --omit xs[0] --minify
+# {"user":{"name":"ada"},"city":"Paris","xs":[20,30]}
+
 # Compare two JSON files structurally
 python json_formatter.py --diff old.json new.json
 # - $.removed: "gone"
@@ -97,7 +111,7 @@ echo '{"a": {"b": 1, "c": [2, 3]}, "d": 4}' | python json_formatter.py --flatten
 # same key are an error, not a silent overwrite)
 
 # Rewrite the file in place with the formatted output (needs a FILE,
-# not stdin; cannot combine with --check, --query, or --diff)
+# not stdin; cannot combine with --check, --query, --pick, or --diff)
 python json_formatter.py data.json --in-place
 python json_formatter.py data.jsonl --jsonl --in-place
 # (in --jsonl mode the file is only rewritten when every line is valid;
@@ -131,8 +145,11 @@ and the file's permissions are kept. All the formatting flags
 
 - It needs a **FILE**: reading from stdin has nothing to write back to.
 - It cannot be combined with `--check` (which prints nothing),
-  `--query` (which would replace the file with the extracted value), or
-  `--diff` (which compares two files).
+  `--query`/`--pick` (which would replace the file with only the
+  extracted value / picked paths), or `--diff` (which compares two
+  files). `--omit` does combine: the file is rewritten without the
+  omitted paths (handy for redacting a secret key in place), and a
+  path that does not resolve leaves the file untouched.
 - In `--jsonl` mode the file is only rewritten when **every** line is
   valid; a single bad line leaves the file untouched and exits 1.
 - If the input file is a symlink, the file it points to is rewritten
@@ -142,7 +159,11 @@ and the file's permissions are kept. All the formatting flags
 Strict JSON: `NaN`, `Infinity`, and `-Infinity` are rejected as invalid
 input — Python's `json` module accepts them by default, but they are not
 valid JSON, so `--check` used to pass a document no other JSON parser
-would accept.
+would accept. An integer literal with more digits than Python's
+integer-string limit (4300 digits by default) is likewise a clean
+invalid-input error (exit 1; exit 2 in a schema file) instead of an
+uncaught traceback (v1.13.0 fix — `json.loads` raises a bare
+`ValueError` for it, not a `JSONDecodeError`).
 
 ## JSON Lines mode (`--jsonl`)
 
@@ -204,6 +225,107 @@ With `--check`, `--query` also validates that the path resolves: exit 0
 only if the JSON is valid *and* the path exists. Keys containing `.`, `[`,
 or `]` cannot be addressed by a path.
 
+An array index with more than 15 significant digits is a malformed path
+(exit 2) — no real array is that long (v1.12.0 fix: an index with
+thousands of digits, or a non-ASCII digit like `²`, used to crash with
+an uncaught `ValueError` traceback instead of a clean error; leading
+zeros are still fine, however many there are).
+
+## Selecting several paths (`--pick`) (v1.12.0)
+
+`--pick PATH` is repeatable: it selects several key paths at once
+(same syntax as `--query`) and prints them as one document that keeps
+their structure, in pick order:
+
+```bash
+echo '{"user": {"name": "ada", "age": 36, "pw": "x"}, "city": "Paris", "xs": [10, 20, 30]}' \
+  | python json_formatter.py --pick user.name --pick user.age --pick xs[2]
+# {
+#   "user": {
+#     "name": "ada",
+#     "age": 36
+#   },
+#   "xs": [
+#     null,
+#     null,
+#     30
+#   ]
+# }
+```
+
+- **Array indexes keep their position**, with `null` filling the gaps
+  nobody picked (`--pick xs[2]` above; `--pick [1].name` on a top-level
+  array gives `[null, {"name": ...}]`).
+- **A path that does not resolve** (missing key, index out of range,
+  wrong type) is exit 1 naming the path, exactly like `--query`; in
+  `--jsonl` mode the offending line is reported with its line number
+  and the rest still process.
+- **Duplicate, overlapping, or conflicting paths are a usage error**
+  (exit 2), never silently merged: `--pick city --pick city` (given
+  twice), `--pick user --pick user.name` (one is already inside the
+  other), `--pick user.name --pick user[0]` (one needs `user` to be an
+  object, the other an array). A malformed path is exit 2 too, like
+  `--query`.
+- It composes with `--minify`, `--sort-keys`, `--indent`, `--color`,
+  `--jsonl` (picked per line), `--merge` (picked from the merged
+  document), `--tolerant`, `--dup-keys`, `--flatten` (the pick runs
+  first, then the result is flattened), `--stats` (the summary
+  describes the picked value), `--validate-schema-lite` (the picked
+  value is validated), and `--check` (every picked path must resolve).
+- It cannot be combined with `--query` (both extract a sub-value —
+  `--query` exactly one, `--pick` several), `--diff`, or `--in-place`
+  (which would replace the file with only the picked paths): exit 2.
+
+## Removing several paths (`--omit`) (v1.13.0)
+
+`--omit PATH` is repeatable: it removes the value at each path (same
+syntax as `--query`) and prints the rest of the document — the inverse
+of `--pick`:
+
+```bash
+echo '{"user": {"name": "ada", "age": 36, "pw": "x"}, "city": "Paris", "xs": [10, 20, 30]}' \
+  | python json_formatter.py --omit user.pw --omit xs[0]
+# {
+#   "user": {
+#     "name": "ada",
+#     "age": 36
+#   },
+#   "city": "Paris",
+#   "xs": [
+#     20,
+#     30
+#   ]
+# }
+```
+
+- **Omitting an array element removes it** and later elements shift
+  down (`--omit xs[0]` above gives `[20, 30]`, not `[null, 20, 30]` —
+  unlike `--pick`, which keeps positions with `null` gaps).
+- **All paths resolve against the original document at once**, so
+  `--omit xs[0] --omit xs[2]` removes the original first and third
+  elements even though the first removal shifts the indexes.
+- **A parent left empty stays**: omitting `a.b` from `{"a": {"b": 1}}`
+  gives `{"a": {}}`.
+- **A path that does not resolve** (missing key, index out of range,
+  wrong type) is exit 1 naming the path, exactly like `--pick`; in
+  `--jsonl` mode the offending line is reported with its line number
+  and the rest still process.
+- **Duplicate, overlapping, or conflicting paths are a usage error**
+  (exit 2), like `--pick`: `--omit city --omit city` (given twice),
+  `--omit user --omit user.name` (one is already inside the other),
+  `--omit user.name --omit user[0]` (one needs `user` to be an
+  object, the other an array). A malformed path is exit 2 too.
+- It composes with `--minify`, `--sort-keys`, `--indent`, `--color`,
+  `--jsonl` (omitted per line), `--merge` (omitted from the merged
+  document), `--tolerant`, `--dup-keys`, `--flatten` (the omit runs
+  first, then the result is flattened), `--stats` (the summary
+  describes the document after omitting), `--validate-schema-lite`
+  (the document after omitting is validated), `--check` (every
+  omitted path must resolve), and `--in-place` (the file is rewritten
+  without the omitted paths).
+- It cannot be combined with `--query` or `--pick` (select or remove,
+  not both), or `--diff`: exit 2.
+
 ## Comparing two files (`--diff`)
 
 `--diff OLD.json NEW.json` compares two JSON files structurally and prints
@@ -220,7 +342,7 @@ when they differ — the summary count (`# 3 differences`) goes to stderr.
 `true` vs `1` counts as a change (different JSON types), while `1` vs
 `1.0` does not (both JSON numbers). Long values are truncated in the
 output. `--diff` takes exactly two files; do not pass a positional FILE
-as well. `--diff` cannot be combined with `--query`, `--jsonl`,
+as well. `--diff` cannot be combined with `--query`, `--pick`, `--omit`, `--jsonl`,
 `--check`, `--minify`, `--sort-keys`, or a non-default `--indent` — those
 flags only apply when formatting a single document, and combining them
 used to silently ignore the flag. `--dup-keys` does combine with
@@ -257,8 +379,8 @@ formatted output:
 The summary respects `--indent` and `--sort-keys` (`--stats --minify`
 prints it on one line). In `--jsonl` mode one compact summary line is
 printed per document, so the output stays line-delimited; a bad line is
-still reported with its line number and exits 1. With `--query` the
-summary describes the extracted value, and `size_bytes` is the byte
+still reported with its line number and exits 1. With `--query`/`--pick`/`--omit`
+the summary describes the extracted/remaining value, and `size_bytes` is the byte
 length of that value serialized as compact JSON.
 
 `--stats` cannot be combined with `--check`, `--diff`, or `--in-place`
@@ -269,7 +391,7 @@ length of that value serialized as compact JSON.
 `--tolerant` accepts one specific piece of almost-JSON: a trailing
 comma, i.e. a comma directly before `}` or `]` outside strings, as
 produced by JavaScript configs and hand-edited files. It composes with
-`--check`, `--jsonl`, `--query`, `--stats`, `--diff` and `--in-place`
+`--check`, `--jsonl`, `--query`, `--pick`, `--omit`, `--stats`, `--diff` and `--in-place`
 (which writes the canonical form back, trailing commas gone). Nothing
 else is tolerated — no comments, no single quotes, no unquoted keys —
 and a comma inside a string (`"a,b"`) is left alone. Without the flag,
@@ -315,7 +437,7 @@ python json_formatter.py --merge base.json override.json
 - It composes with `--minify`, `--sort-keys`, `--indent`, `--stats`
   (whose summary describes the merged document; `size_bytes` is the
   byte length of the merged value serialized as compact JSON),
-  `--query` (which runs against the merged result), `--check`,
+  `--query`/`--pick`/`--omit` (which run against the merged result), `--check`,
   `--tolerant`, `--dup-keys`, `--flatten`, and
   `--validate-schema-lite` (which validates the merged document). It
   cannot be combined with `--jsonl`, `--diff`, or `--in-place`
@@ -337,8 +459,8 @@ the same key (`{"a.b": 1, "a": {"b": 2}}`) are an error instead of
 one value silently overwriting the other. An empty-string key keeps
 its own segment: `{"": {"a": 1}}` flattens to `{".a": 1}` (v1.9.0 fix —
 the empty key used to vanish, silently merging its contents into the
-top level). It composes with `--query`
-(the query runs first, then the extracted value is flattened),
+top level). It composes with `--query`/`--pick`/`--omit`
+(the extraction/removal runs first, then the result is flattened),
 `--jsonl` (per line), `--minify`/`--sort-keys`/`--indent`, `--in-place`
 (which writes the flattened form back) and `--stats` (whose summary
 then describes the flattened value); it cannot be combined with
@@ -392,7 +514,7 @@ Rules:
   problem — a typo'd schema fails fast instead of silently passing
   documents. A missing, unreadable, or invalid-JSON schema file is
   also exit 2.
-- **It composes with `--query`** (the extracted value is validated),
+- **It composes with `--query`/`--pick`/`--omit`** (the extracted/remaining value is validated),
   **`--jsonl`** (each line is validated; a valid line prints nothing,
   violations are reported per line on stderr with the line number, and
   the rest still process), **`--merge`** (the merged document is
@@ -419,7 +541,7 @@ digits) is never mistaken for syntax.
   any value, including empty, per the [NO_COLOR convention](https://no-color.org)
   — colour is disabled even with `--color`.
 - It composes with `--minify`, `--sort-keys`, `--indent`, `--jsonl`
-  (each document is coloured), `--query`, `--flatten`, and `--merge`.
+  (each document is coloured), `--query`, `--pick`, `--omit`, `--flatten`, and `--merge`.
 - It cannot be combined with `--check`, `--stats`, `--diff`,
   `--in-place`, or `--validate-schema-lite` (exit 2): those do not print
   formatted JSON to stdout, so colour would be silently ignored — or, with
@@ -435,8 +557,8 @@ real non-ASCII text stays unescaped.
 | Code | Meaning |
 |------|---------|
 | 0 | Success (or valid JSON with `--check`; identical documents with `--diff`; a document passing `--validate-schema-lite`, which prints `valid`) |
-| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query` path that does not resolve; also documents that differ with `--diff`; also a `--flatten` key collision; also a document that violates `--validate-schema-lite` |
-| 2 | Bad argument (e.g. negative `--indent`, malformed `--query` path, `--diff` with a positional FILE, `--diff` combined with `--query`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`, `--merge` with fewer than two files or combined with `--jsonl`/`--diff`/`--in-place`, a `--merge` input whose top level is not a JSON object, a `--validate-schema-lite` conflict, `--color` combined with `--check`/`--stats`/`--diff`/`--in-place`/`--validate-schema-lite`, or a missing/invalid/malformed schema file) |
+| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query`/`--pick`/`--omit` path that does not resolve; also documents that differ with `--diff`; also a `--flatten` key collision; also a document that violates `--validate-schema-lite` |
+| 2 | Bad argument (e.g. negative `--indent`, malformed `--query`/`--pick`/`--omit` path, duplicate/overlapping/conflicting `--pick`/`--omit` paths, `--pick` combined with `--query`/`--diff`/`--in-place`, `--omit` combined with `--query`/`--pick`/`--diff`, `--diff` with a positional FILE, `--diff` combined with `--query`/`--pick`/`--omit`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`, `--merge` with fewer than two files or combined with `--jsonl`/`--diff`/`--in-place`, a `--merge` input whose top level is not a JSON object, a `--validate-schema-lite` conflict, `--color` combined with `--check`/`--stats`/`--diff`/`--in-place`/`--validate-schema-lite`, or a missing/invalid/malformed schema file) |
 
 Invalid JSON produces a clean one-line error on stderr, e.g.:
 

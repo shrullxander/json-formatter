@@ -1348,5 +1348,398 @@ class TestLoneSurrogates(unittest.TestCase):
                          len(r'"\ud800"'))
 
 
+class TestPick(unittest.TestCase):
+    """--pick PATH (repeatable, v1.12.0): select several key paths at
+    once, printed as one document that keeps their structure."""
+
+    DOC = ('{"user": {"name": "ada", "age": 36, "pw": "x"},'
+           ' "city": "Paris", "xs": [10, 20, 30]}')
+
+    def test_cli_multiple_paths_keep_structure_and_order(self):
+        code, out, err = run_cli("--pick", "user.name", "--pick",
+                                 "user.age", "--pick", "city",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        picked = json.loads(out)
+        self.assertEqual(picked, {"user": {"name": "ada", "age": 36},
+                                  "city": "Paris"})
+        self.assertEqual(list(picked), ["user", "city"])
+        self.assertEqual(list(picked["user"]), ["name", "age"])
+
+    def test_cli_array_indexes_keep_position_with_null_gaps(self):
+        code, out, err = run_cli("--pick", "xs[2]", "--pick", "xs[0]",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {"xs": [10, None, 30]})
+        code, out, err = run_cli("--pick", "[1].name", "--pick", "[0].name",
+                                 stdin='[{"name": "ada"}, {"name": "bob"}]')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out),
+                         [{"name": "ada"}, {"name": "bob"}])
+
+    def test_cli_single_pick_and_whole_subtree(self):
+        code, out, err = run_cli("--pick", "user", stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out),
+                         {"user": {"name": "ada", "age": 36, "pw": "x"}})
+
+    def test_cli_missing_or_wrong_type_is_exit_1(self):
+        for path in ("nope", "user.nope", "xs[9]", "city[0]", "xs.name"):
+            code, out, err = run_cli("--pick", path, stdin=self.DOC)
+            self.assertEqual(code, 1, msg=path)
+            self.assertIn(f"--pick {path!r}", err)
+            self.assertEqual(out, "")
+            self.assertNotIn("Traceback", err)
+
+    def test_cli_malformed_duplicate_overlap_conflict_exit_2(self):
+        cases = [
+            (["--pick", "a..b"], "invalid --pick path"),
+            (["--pick", ""], "empty --pick path"),
+            (["--pick", "city", "--pick", "city"], "given twice"),
+            (["--pick", "user", "--pick", "user.name"], "overlap"),
+            (["--pick", "user.name", "--pick", "user"], "overlap"),
+            (["--pick", "xs[0]", "--pick", "xs"], "overlap"),
+            (["--pick", "user.name", "--pick", "user[0]"], "conflict"),
+            (["--pick", "city", "--pick", "[0]"], "conflict"),
+        ]
+        for argv, needle in cases:
+            code, out, err = run_cli(*argv, stdin=self.DOC)
+            self.assertEqual(code, 2, msg=argv)
+            self.assertIn(needle, err, msg=argv)
+            self.assertEqual(out, "")
+
+    def test_cli_conflicts_with_query_diff_in_place_exit_2(self):
+        code, _, err = run_cli("--pick", "city", "--query", "city",
+                               stdin=self.DOC)
+        self.assertEqual(code, 2)
+        self.assertIn("--pick cannot be combined with --query", err)
+        with tempfile.TemporaryDirectory() as d:
+            a = _write_json(d, "a.json", {"city": "Paris"})
+            b = _write_json(d, "b.json", {"city": "Rome"})
+            code, _, err = run_cli("--pick", "city", "--diff", a, b)
+            self.assertEqual(code, 2)
+            self.assertIn("--diff cannot be combined with --pick", err)
+            p = Path(d) / "data.json"
+            p.write_text(self.DOC, encoding="utf-8")
+            code, _, err = run_cli(str(p), "--pick", "city", "--in-place")
+            self.assertEqual(code, 2)
+            self.assertIn("--in-place cannot be combined with --pick", err)
+            self.assertEqual(p.read_text(encoding="utf-8"), self.DOC)
+
+    def test_cli_composes_with_formatting_and_modes(self):
+        code, out, err = run_cli("--pick", "city", "--pick", "user.name",
+                                 "--minify", "--sort-keys", stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.strip(),
+                         '{"city":"Paris","user":{"name":"ada"}}')
+        code, out, err = run_cli("--pick", "city", "--color",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(strip_ansi(out)), {"city": "Paris"})
+        code, out, err = run_cli("--pick", "user.name", "--flatten",
+                                 "--minify", stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {"user.name": "ada"})
+        code, out, err = run_cli("--pick", "city", "--check",
+                                 stdin=self.DOC)
+        self.assertEqual((code, out), (0, ""))
+        code, _, err = run_cli("--pick", "nope", "--check", stdin=self.DOC)
+        self.assertEqual(code, 1)
+        self.assertIn("--pick 'nope'", err)
+
+    def test_cli_composes_with_jsonl_stats_schema_merge(self):
+        code, out, err = run_cli(
+            "--jsonl", "--pick", "a", "--minify",
+            stdin='{"a": 1, "b": 2}\n{"b": 3}\n{"a": 4}\n')
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '{"a":1}\n{"a":4}\n')
+        self.assertIn("line 2", err)
+        self.assertIn("--pick 'a'", err)
+        code, out, err = run_cli("--pick", "city", "--stats",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        stats = json.loads(out)
+        self.assertEqual(stats["top_level_type"], "object")
+        self.assertEqual(stats["key_count"], 1)
+        self.assertEqual(stats["size_bytes"], len('{"city":"Paris"}'))
+        with tempfile.TemporaryDirectory() as d:
+            schema = _write_json(d, "schema.json",
+                                 {"required": ["city"],
+                                  "types": {"city": "string"}})
+            code, out, err = run_cli("--pick", "city",
+                                     "--validate-schema-lite", schema,
+                                     stdin=self.DOC)
+            self.assertEqual(code, 0, msg=err)
+            self.assertEqual(out.strip(), "valid")
+            a = _write_json(d, "a.json", {"x": 1, "y": 2})
+            b = _write_json(d, "b.json", {"y": 9, "z": 3})
+            code, out, err = run_cli("--merge", a, b, "--pick", "y",
+                                     "--pick", "z", "--minify")
+            self.assertEqual(code, 0, msg=err)
+            self.assertEqual(json.loads(out), {"y": 9, "z": 3})
+
+    def test_unit_pick_paths_owns_its_structure(self):
+        data = {"a": {"b": [1, 2]}, "c": 3}
+        picks = [("a.b", jf.parse_query("a.b", flag="--pick")),
+                 ("c", jf.parse_query("c", flag="--pick"))]
+        jf.validate_pick_paths(picks)
+        picked = jf.pick_paths(data, picks)
+        self.assertEqual(picked, {"a": {"b": [1, 2]}, "c": 3})
+        picked["a"]["b"].append(99)
+        self.assertEqual(data["a"]["b"], [1, 2])
+
+
+class TestHugeArrayIndex(unittest.TestCase):
+    """v1.12.0 fix: an array index with thousands of digits used to
+    crash with an uncaught ValueError traceback (Python's
+    int_max_str_digits limit), as did a non-ASCII digit like '²'
+    (str.isdigit() accepts it, int() does not)."""
+
+    def test_cli_huge_index_is_clean_exit_2(self):
+        for flag in ("--query", "--pick"):
+            code, out, err = run_cli(flag, "a[" + "9" * 5000 + "]",
+                                     stdin='{"a": [10, 20]}')
+            self.assertEqual(code, 2, msg=flag)
+            self.assertIn("array index too large (5000 digits)", err)
+            self.assertNotIn("Traceback", err)
+            self.assertLess(len(err), 200)  # path not echoed back
+
+    def test_cli_non_ascii_digit_index_is_clean_exit_2(self):
+        code, _, err = run_cli("--query", "a[\u00b2]",
+                               stdin='{"a": [10, 20]}')
+        self.assertEqual(code, 2)
+        self.assertIn("bad array index", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_cli_many_leading_zeros_still_mean_the_index(self):
+        code, out, err = run_cli("--query", "a[" + "0" * 5000 + "1]",
+                                 stdin='{"a": [10, 20]}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.strip(), "20")
+
+
+class TestOmit(unittest.TestCase):
+    """--omit PATH (repeatable, v1.13.0): remove several key paths
+    from the document, the inverse of --pick."""
+
+    DOC = ('{"user": {"name": "ada", "age": 36, "pw": "x"},'
+           ' "city": "Paris", "xs": [10, 20, 30]}')
+
+    def test_cli_multiple_paths_removed_rest_kept(self):
+        code, out, err = run_cli("--omit", "user.pw", "--omit", "city",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out),
+                         {"user": {"name": "ada", "age": 36},
+                          "xs": [10, 20, 30]})
+
+    def test_cli_array_element_removed_and_shifts_down(self):
+        # Unlike --pick (null gaps), --omit removes the element.
+        code, out, err = run_cli("--omit", "xs[0]", "--minify",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out)["xs"], [20, 30])
+        code, out, err = run_cli("--omit", "[1]", "--minify",
+                                 stdin='[{"name": "ada"}, {"name": "bob"}]')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), [{"name": "ada"}])
+
+    def test_cli_array_indexes_refer_to_original_document(self):
+        # xs[0] and xs[2] are the original 10 and 30; removing one
+        # by one would shift 30 into position 1 and then miss/fail.
+        code, out, err = run_cli("--omit", "xs[0]", "--omit", "xs[2]",
+                                 "--minify", stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out)["xs"], [20])
+        # A sub-path under a later index is likewise original-based.
+        code, out, err = run_cli(
+            "--omit", "[0]", "--omit", "[2].pw", "--minify",
+            stdin='[{"n": 1}, {"n": 2}, {"n": 3, "pw": "x"}]')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), [{"n": 2}, {"n": 3}])
+
+    def test_cli_parent_left_empty_stays(self):
+        code, out, err = run_cli("--omit", "a.b", "--minify",
+                                 stdin='{"a": {"b": 1}, "c": 2}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {"a": {}, "c": 2})
+
+    def test_cli_missing_or_wrong_type_is_exit_1(self):
+        for path in ("nope", "user.nope", "xs[9]", "city[0]", "xs.name"):
+            code, out, err = run_cli("--omit", path, stdin=self.DOC)
+            self.assertEqual(code, 1, msg=path)
+            self.assertIn(f"--omit {path!r}", err)
+            self.assertEqual(out, "")
+            self.assertNotIn("Traceback", err)
+
+    def test_cli_malformed_duplicate_overlap_conflict_exit_2(self):
+        cases = [
+            (["--omit", "a..b"], "invalid --omit path"),
+            (["--omit", ""], "empty --omit path"),
+            (["--omit", "city", "--omit", "city"], "given twice"),
+            (["--omit", "user", "--omit", "user.name"], "overlap"),
+            (["--omit", "user.name", "--omit", "user"], "overlap"),
+            (["--omit", "xs[0]", "--omit", "xs"], "overlap"),
+            (["--omit", "user.name", "--omit", "user[0]"], "conflict"),
+            (["--omit", "city", "--omit", "[0]"], "conflict"),
+        ]
+        for argv, needle in cases:
+            code, out, err = run_cli(*argv, stdin=self.DOC)
+            self.assertEqual(code, 2, msg=argv)
+            self.assertIn(needle, err, msg=argv)
+            self.assertEqual(out, "")
+
+    def test_cli_conflicts_with_query_pick_diff_exit_2(self):
+        code, _, err = run_cli("--omit", "city", "--query", "city",
+                               stdin=self.DOC)
+        self.assertEqual(code, 2)
+        self.assertIn("--omit cannot be combined with --query", err)
+        code, _, err = run_cli("--omit", "city", "--pick", "city",
+                               stdin=self.DOC)
+        self.assertEqual(code, 2)
+        self.assertIn("--omit cannot be combined with --pick", err)
+        with tempfile.TemporaryDirectory() as d:
+            a = _write_json(d, "a.json", {"city": "Paris"})
+            b = _write_json(d, "b.json", {"city": "Rome"})
+            code, _, err = run_cli("--omit", "city", "--diff", a, b)
+            self.assertEqual(code, 2)
+            self.assertIn("--diff cannot be combined with --omit", err)
+
+    def test_cli_composes_with_formatting_and_modes(self):
+        code, out, err = run_cli("--omit", "user.pw", "--omit", "xs",
+                                 "--minify", "--sort-keys", stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(
+            out.strip(),
+            '{"city":"Paris","user":{"age":36,"name":"ada"}}')
+        code, out, err = run_cli("--omit", "city", "--indent", "4",
+                                 stdin='{"city": "Paris", "a": {"b": 1}}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn('    "b": 1', out)
+        code, out, err = run_cli("--omit", "city", "--color",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertNotIn("Paris", strip_ansi(out))
+        self.assertEqual(json.loads(strip_ansi(out))["user"]["name"],
+                         "ada")
+        code, out, err = run_cli("--omit", "user.pw", "--flatten",
+                                 "--minify", stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        flat = json.loads(out)
+        self.assertNotIn("user.pw", flat)
+        self.assertEqual(flat["user.name"], "ada")
+        code, out, err = run_cli("--omit", "city", "--check",
+                                 stdin=self.DOC)
+        self.assertEqual((code, out), (0, ""))
+        code, _, err = run_cli("--omit", "nope", "--check",
+                               stdin=self.DOC)
+        self.assertEqual(code, 1)
+        self.assertIn("--omit 'nope'", err)
+
+    def test_cli_composes_with_jsonl_stats_schema_merge(self):
+        code, out, err = run_cli(
+            "--jsonl", "--omit", "b", "--minify",
+            stdin='{"a": 1, "b": 2}\n{"a": 3}\n{"a": 4, "b": 5}\n')
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '{"a":1}\n{"a":4}\n')
+        self.assertIn("line 2", err)
+        self.assertIn("--omit 'b'", err)
+        code, out, err = run_cli("--omit", "user", "--omit", "xs",
+                                 "--stats", stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        stats = json.loads(out)
+        self.assertEqual(stats["key_count"], 1)
+        self.assertEqual(stats["size_bytes"], len('{"city":"Paris"}'))
+        with tempfile.TemporaryDirectory() as d:
+            schema = _write_json(d, "schema.json",
+                                 {"required": ["city"],
+                                  "types": {"city": "string"}})
+            code, out, err = run_cli("--omit", "user", "--omit", "xs",
+                                     "--validate-schema-lite", schema,
+                                     stdin=self.DOC)
+            self.assertEqual(code, 0, msg=err)
+            self.assertEqual(out.strip(), "valid")
+            a = _write_json(d, "a.json", {"x": 1, "y": 2})
+            b = _write_json(d, "b.json", {"y": 9, "z": 3})
+            code, out, err = run_cli("--merge", a, b, "--omit", "y",
+                                     "--minify")
+            self.assertEqual(code, 0, msg=err)
+            self.assertEqual(json.loads(out), {"x": 1, "z": 3})
+
+    def test_cli_in_place_rewrites_without_omitted_paths(self):
+        # Unlike --pick/--query, --omit keeps the whole document, so
+        # --in-place is allowed (redact a key in place).
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "data.json"
+            p.write_text(self.DOC, encoding="utf-8")
+            code, out, err = run_cli(str(p), "--omit", "user.pw",
+                                     "--in-place", "--minify")
+            self.assertEqual(code, 0, msg=err)
+            self.assertEqual(out, "")
+            saved = json.loads(p.read_text(encoding="utf-8"))
+            self.assertNotIn("pw", saved["user"])
+            self.assertEqual(saved["city"], "Paris")
+            # A path that does not resolve leaves the file untouched.
+            before = p.read_text(encoding="utf-8")
+            code, _, err = run_cli(str(p), "--omit", "nope",
+                                   "--in-place")
+            self.assertEqual(code, 1)
+            self.assertEqual(p.read_text(encoding="utf-8"), before)
+
+    def test_unit_omit_paths_does_not_mutate_input(self):
+        data = {"a": {"b": [1, 2, 3]}, "c": 4}
+        omits = [("a.b[0]", jf.parse_query("a.b[0]", flag="--omit")),
+                 ("c", jf.parse_query("c", flag="--omit"))]
+        jf.validate_pick_paths(omits, flag="--omit")
+        result = jf.omit_paths(data, omits)
+        self.assertEqual(result, {"a": {"b": [2, 3]}})
+        result["a"]["b"].append(99)
+        self.assertEqual(data, {"a": {"b": [1, 2, 3]}, "c": 4})
+
+
+class TestHugeIntegerLiteral(unittest.TestCase):
+    """v1.13.0 fix: an integer literal with more digits than
+    Python's int_max_str_digits limit (4300) used to crash every
+    parse path with an uncaught ValueError traceback, because
+    json.loads raises ValueError (not JSONDecodeError) for it."""
+
+    HUGE = "1" * 5000
+
+    def test_cli_huge_integer_is_clean_exit_1(self):
+        for stdin in (self.HUGE, '{"a": ' + self.HUGE + "}"):
+            code, out, err = run_cli(stdin=stdin)
+            self.assertEqual(code, 1)
+            self.assertIn("integer literal has too many digits", err)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(out, "")
+
+    def test_cli_huge_integer_jsonl_line_reported_rest_continue(self):
+        code, out, err = run_cli(
+            "--jsonl", "--minify",
+            stdin='{"a": 1}\n' + self.HUGE + '\n{"b": 2}\n')
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '{"a":1}\n{"b":2}\n')
+        self.assertIn("line 2", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_cli_huge_integer_in_schema_file_is_exit_2(self):
+        with tempfile.TemporaryDirectory() as d:
+            schema = Path(d) / "schema.json"
+            schema.write_text('{"types": {"a": ' + self.HUGE + "}}",
+                              encoding="utf-8")
+            code, out, err = run_cli("--validate-schema-lite",
+                                     str(schema), stdin='{"a": 1}')
+            self.assertEqual(code, 2)
+            self.assertIn("invalid JSON", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_cli_integer_at_the_limit_still_parses(self):
+        digits = "1" * 4300
+        code, out, err = run_cli(stdin=digits)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.strip(), digits)
+
+
+
 if __name__ == "__main__":
     unittest.main()

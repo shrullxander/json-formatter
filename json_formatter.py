@@ -5,6 +5,8 @@ Usage:
     python json_formatter.py [FILE] [--minify] [--sort-keys] [--indent N] [--check]
     python json_formatter.py [FILE] --jsonl [--minify] [--sort-keys] [--indent N] [--check]
     python json_formatter.py [FILE] --query a.b[0]
+    python json_formatter.py [FILE] --pick a.b --pick c[0]
+    python json_formatter.py [FILE] --omit a.b --omit c[0]
     python json_formatter.py [FILE] --dup-keys
     python json_formatter.py FILE --in-place
     python json_formatter.py [FILE] --stats
@@ -20,7 +22,9 @@ If FILE is omitted, JSON is read from stdin. Output goes to stdout.
 With --in-place, the input FILE is rewritten with the formatted
 output (atomically: a temp file in the same directory, then renamed
 over the original, keeping its permissions). It needs a FILE, not
-stdin, and cannot be combined with --check, --query, or --diff. In
+stdin, and cannot be combined with --check, --query, --pick, or --diff (but
+--omit does combine: the file keeps everything except the omitted
+paths). In
 --jsonl mode the file is only rewritten when every line is valid; a
 bad line leaves the file untouched and exits 1.
 
@@ -38,6 +42,50 @@ JSON). PATH is a dot-separated key path with optional array indexes, e.g.
 "a.b[0]", "a[1].b", "users[0].name", or a plain key such as "name". A missing
 key, an out-of-range index, or a lookup through the wrong type is an error
 (exit 1; in --jsonl mode the offending line is reported and the rest continue).
+
+With --pick PATH (repeatable), several key paths are selected at once
+and printed as one document that keeps their structure:
+``--pick user.name --pick user.age --pick city`` prints
+``{"user": {"name": ..., "age": ...}, "city": ...}``. Array indexes
+keep their position, with null filling the gaps (``--pick xs[2]`` gives
+``{"xs": [null, null, ...]}``). Paths use the --query syntax and fail
+the same way when they do not resolve (exit 1; per line in --jsonl
+mode). Duplicate paths, overlapping paths (``--pick a --pick a.b`` —
+the second is already inside the first), and paths that would need
+one node to be both an object and an array (``--pick a.b --pick
+a[0]``) are usage errors (exit 2), never silently merged. It composes
+with --minify, --sort-keys, --indent, --color, --jsonl (per line),
+--merge (picked from the merged document), --tolerant, --dup-keys,
+--flatten (the pick runs first, then the result is flattened),
+--stats (the summary describes the picked value),
+--validate-schema-lite (the picked value is validated) and --check
+(every picked path must resolve); it cannot be combined with --query
+(both extract a sub-value), --diff, or --in-place (which would
+replace the file with only the picked paths) — exit 2.
+
+With --omit PATH (repeatable), the value at each PATH is removed
+from the document and the rest is printed — the inverse of --pick,
+with the same path syntax. Omitting an object key deletes the key;
+omitting an array element removes the element, so later elements
+shift down (``--omit xs[0]`` on ``[10, 20, 30]`` gives ``[20, 30]``,
+not ``[null, 20, 30]`` — unlike --pick, which keeps positions with
+null gaps). Several paths are resolved against the original
+document at once, so ``--omit xs[0] --omit xs[2]`` removes the
+original first and third elements even though the first removal
+shifts the indexes. A parent left empty stays (omitting ``a.b``
+from ``{"a": {"b": 1}}`` gives ``{"a": {}}``). A path that does not
+resolve fails exactly like --pick (exit 1; per line in --jsonl
+mode), and duplicate, overlapping, or conflicting paths are a usage
+error (exit 2), also like --pick. It composes with --minify,
+--sort-keys, --indent, --color, --jsonl (per line), --merge
+(omitted from the merged document), --tolerant, --dup-keys,
+--flatten (the omit runs first, then the result is flattened),
+--stats (the summary describes the document after omitting),
+--validate-schema-lite (the document after omitting is validated),
+--check (every omitted path must resolve) and --in-place (the file
+is rewritten without the omitted paths — handy for redacting a
+secret key); it cannot be combined with --pick or --query (select
+or remove, not both) or --diff — exit 2.
 
 With --dup-keys, duplicate object keys are reported as warnings on
 stderr (``warning: duplicate key "a" at $.obj (kept last value)``) —
@@ -65,8 +113,8 @@ Empty objects and arrays are kept as values (``{"a": {}}`` stays
 ``{"a": {}}``) so flattening never silently drops a key, and two
 paths that flatten to the same key (``{"a.b": 1, "a": {"b": 2}}``)
 are an error instead of one value silently overwriting the other.
-It composes with --query (the query runs first, then the extracted
-value is flattened), --jsonl (per line), --minify/--sort-keys/--indent,
+It composes with --query/--pick (the extraction runs first, then the
+extracted value is flattened), --jsonl (per line), --minify/--sort-keys/--indent,
 --in-place (which writes the flattened form back) and --stats (whose
 summary then describes the flattened value); it cannot be combined
 with --diff. An empty-string key keeps its own segment: ``{"": {"a":
@@ -81,8 +129,8 @@ not concatenated. Each input's top level must be a JSON object
 (anything else is a usage error, exit 2, naming the file); a missing,
 unreadable, or invalid file is reported like any other bad input
 (exit 1). The merged result is then handled like a single document:
---minify, --sort-keys, --indent, --stats, --query and --check all
-apply to it. --merge cannot be combined with --jsonl, --diff or
+--minify, --sort-keys, --indent, --stats, --query, --pick and --check
+all apply to it. --merge cannot be combined with --jsonl, --diff or
 --in-place, and takes its files as its own arguments (do not also
 pass a positional FILE).
 
@@ -90,8 +138,8 @@ With --stats, a summary of the document is printed instead of the
 formatted JSON: the top-level type, the total number of object keys
 at every depth, the maximum nesting depth, a count of values by JSON
 type, and the size in bytes. In --jsonl mode one compact summary line
-is printed per document; with --query the summary describes the
-extracted value. --stats cannot be combined with --check, --diff, or
+is printed per document; with --query/--pick the summary describes
+the extracted value. --stats cannot be combined with --check, --diff, or
 --in-place.
 
 With --diff OLD.json NEW.json, the two files are compared structurally
@@ -115,7 +163,7 @@ present) and "types" (a mapping from key to a type name — "string",
 accepts ints but not booleans). A type may also be a nested schema
 ({"required": [...], "types": {...}}) for an object value, or
 {"items": <type>} to check every element of an array. It composes
-with --query (the extracted value is validated), --jsonl (each line
+with --query/--pick (the extracted value is validated), --jsonl (each line
 is validated, violations reported with line numbers, valid lines
 print nothing), --merge (the merged document is validated),
 --tolerant and --dup-keys; it cannot be combined with --diff,
@@ -131,7 +179,7 @@ coloured, even on a terminal, and with the flag it is coloured even when
 stdout is a pipe (so ``--color | less -R`` works) — except that the
 NO_COLOR environment variable, set to any value including empty,
 disables it, per the NO_COLOR convention. It composes with --minify,
---sort-keys, --indent, --jsonl, --query, --flatten and --merge; it
+--sort-keys, --indent, --jsonl, --query, --pick, --flatten and --merge; it
 cannot be combined with --check, --stats, --diff, --in-place or
 --validate-schema-lite (exit 2), since those do not print formatted
 JSON to stdout and colour would either be silently ignored or, worse,
@@ -140,7 +188,7 @@ written into the file by --in-place.
 Exit codes:
     0  success (or valid JSON with --check; identical documents with --diff; a document passing --validate-schema-lite)
     1  invalid JSON / unreadable input (in --jsonl mode: at least one line invalid); also a document that violates --validate-schema-lite
-    2  argument error (argparse default); also a --merge input whose top level is not a JSON object, fewer than two --merge files, a --merge/--diff/--in-place conflict, a --validate-schema-lite conflict, a --color conflict, or a missing/invalid/malformed schema file
+    2  argument error (argparse default); also a --merge input whose top level is not a JSON object, fewer than two --merge files, a --merge/--diff/--in-place conflict, a --pick conflict (with --query/--diff/--in-place, or duplicate/overlapping/conflicting paths), an --omit conflict (with --query/--pick/--diff, or duplicate/overlapping/conflicting paths), a --validate-schema-lite conflict, a --color conflict, or a missing/invalid/malformed schema file
 """
 
 import argparse
@@ -151,7 +199,7 @@ import signal
 import sys
 import tempfile
 
-__version__ = "1.11.0"
+__version__ = "1.13.0"
 
 # Die quietly with SIGPIPE (exit 141) when downstream closes the pipe,
 # like a normal Unix tool, instead of a BrokenPipeError traceback.
@@ -204,6 +252,39 @@ def parse_args(argv=None):
         default=None,
         help="extract the value at key path PATH, e.g. a.b[0], a[1].b, "
              "users[0].name, or a plain key; output is still formatted JSON",
+    )
+    parser.add_argument(
+        "--pick",
+        metavar="PATH",
+        action="append",
+        default=None,
+        help="select the value at key path PATH (same syntax as "
+             "--query), keeping its structure; repeatable to select "
+             "several paths at once, printed as one document "
+             "(--pick user.name --pick city); duplicate, overlapping "
+             "(--pick a --pick a.b) or conflicting (--pick a.b "
+             "--pick a[0]) paths are a usage error; composes with "
+             "--minify, --sort-keys, --indent, --color, --jsonl, "
+             "--merge, --flatten, --stats, --validate-schema-lite "
+             "and --check; cannot be combined with --query, --diff "
+             "or --in-place",
+    )
+    parser.add_argument(
+        "--omit",
+        metavar="PATH",
+        action="append",
+        default=None,
+        help="remove the value at key path PATH (same syntax as "
+             "--query) from the output; repeatable to remove several "
+             "paths at once, all resolved against the original "
+             "document (--omit user.pw --omit xs[0]); omitting an "
+             "array element removes it and shifts later elements "
+             "down; duplicate, overlapping (--omit a --omit a.b) or "
+             "conflicting (--omit a.b --omit a[0]) paths are a usage "
+             "error; composes with --minify, --sort-keys, --indent, "
+             "--color, --jsonl, --merge, --flatten, --stats, "
+             "--validate-schema-lite, --check and --in-place; "
+             "cannot be combined with --query, --pick or --diff",
     )
     parser.add_argument(
         "--diff",
@@ -420,6 +501,30 @@ def strip_trailing_commas(raw: str) -> str:
     return "".join(out)
 
 
+def _loads_json(raw, **kwargs):
+    """json.loads with strict constants and a clean huge-integer error.
+
+    An integer literal with more digits than Python's
+    int_max_str_digits limit (4300 by default) makes json.loads raise
+    a bare ValueError, not a JSONDecodeError (v1.13.0 fix): every
+    parse path — single document, --jsonl line, --merge/--diff file,
+    schema file — used to crash with an uncaught traceback on such a
+    document instead of reporting invalid input. Convert it to a
+    JSONDecodeError so callers handle it like any other bad input.
+    The literal itself is not echoed (it is thousands of digits).
+    """
+    try:
+        return json.loads(raw, parse_constant=_reject_constant, **kwargs)
+    except json.JSONDecodeError:
+        raise
+    except ValueError:
+        limit = (sys.get_int_max_str_digits()
+                 if hasattr(sys, "get_int_max_str_digits") else 4300)
+        raise json.JSONDecodeError(
+            f"integer literal has too many digits (over the "
+            f"{limit}-digit limit)", raw, 0) from None
+
+
 def parse_json(raw, *, dup_keys=False, tolerant=False):
     """Parse *raw* JSON; returns ``(data, dup_warnings)``.
 
@@ -433,13 +538,12 @@ def parse_json(raw, *, dup_keys=False, tolerant=False):
     if tolerant:
         raw = strip_trailing_commas(raw)
     if dup_keys:
-        data = json.loads(raw, object_pairs_hook=_object_pairs_hook,
-                          parse_constant=_reject_constant)
+        data = _loads_json(raw, object_pairs_hook=_object_pairs_hook)
         return data, collect_dup_warnings(data)
-    return json.loads(raw, parse_constant=_reject_constant), []
+    return _loads_json(raw), []
 
 
-def parse_query(path):
+def parse_query(path, flag="--query"):
     """Parse a key path like "a.b[0]" into [('key', 'a'), ('key', 'b'), ('index', 0)].
 
     Raises QueryError on a malformed path (empty path, leading/trailing or
@@ -447,10 +551,22 @@ def parse_query(path):
     '[' or ']'; use bracket indexes only for arrays. A key directly after
     an index (``a[0]b``) or an index directly after a dot (``a.[0]``) is
     also malformed: an index must follow a key or another index, and a
-    key after an index needs a '.' separator.
+    key after an index needs a '.' separator. *flag* names the option in
+    error messages ("--query", "--pick" or "--omit", which share
+    this syntax).
+
+    An index with more than 15 significant digits is malformed too
+    (v1.12.0 fix): converting it with int() used to crash with an
+    uncaught ValueError once the digit count passed Python's
+    int_max_str_digits limit (4300), and a non-ASCII digit like '²'
+    (which str.isdigit() accepts but int() rejects) crashed the same
+    way. Leading zeros are fine however many there are: they are
+    stripped before the length check, so a[000...01] still means [1].
+    No real array is anywhere near 10**15 long, so such an index could
+    only ever be out of range.
     """
     if not path:
-        raise QueryError("empty --query path")
+        raise QueryError(f"empty {flag} path")
     tokens = []
     i, n = 0, len(path)
     # What the previous token was: None at the start, then "key",
@@ -461,70 +577,236 @@ def parse_query(path):
         if ch == ".":
             if prev in (None, "dot"):
                 raise QueryError(
-                    f"invalid --query path {path!r}: unexpected '.'")
+                    f"invalid {flag} path {path!r}: unexpected '.'")
             i += 1
             if i >= n:
                 raise QueryError(
-                    f"invalid --query path {path!r}: must not end with '.'")
+                    f"invalid {flag} path {path!r}: must not end with '.'")
             prev = "dot"
             continue
         if ch == "[":
             if prev == "dot":
                 raise QueryError(
-                    f"invalid --query path {path!r}: unexpected '[' after '.'")
+                    f"invalid {flag} path {path!r}: unexpected '[' after '.'")
             j = path.find("]", i)
             if j == -1:
-                raise QueryError(f"invalid --query path {path!r}: missing ']'")
+                raise QueryError(f"invalid {flag} path {path!r}: missing ']'")
             inner = path[i + 1:j]
-            if not inner.isdigit():
+            if not inner.isascii() or not inner.isdigit():
                 raise QueryError(
-                    f"invalid --query path {path!r}: bad array index {inner!r}")
-            tokens.append(("index", int(inner)))
+                    f"invalid {flag} path {path!r}: bad array index {inner!r}")
+            significant = inner.lstrip("0") or "0"
+            if len(significant) > 15:
+                # No {path!r} here: the path is the huge digit string
+                # itself, and echoing it would flood stderr.
+                raise QueryError(
+                    f"invalid {flag} path: array index too large "
+                    f"({len(significant)} digits)")
+            tokens.append(("index", int(significant)))
             prev = "index"
             i = j + 1
             continue
         if prev == "index":
             raise QueryError(
-                f"invalid --query path {path!r}: expected '.' after ']'")
+                f"invalid {flag} path {path!r}: expected '.' after ']'")
         j = i
         while j < n and path[j] not in ".[":
             j += 1
         if "]" in path[i:j]:
             raise QueryError(
-                f"invalid --query path {path!r}: key may not contain ']'")
+                f"invalid {flag} path {path!r}: key may not contain ']'")
         tokens.append(("key", path[i:j]))
         prev = "key"
         i = j
     return tokens
 
 
-def extract_query(data, tokens, path):
+def extract_query(data, tokens, path, flag="--query"):
     """Walk *data* along parsed *tokens*; return the value found.
 
     Raises QueryError with a specific message when a key is missing, an
-    index is out of range, or a step meets the wrong JSON type.
+    index is out of range, or a step meets the wrong JSON type. *flag*
+    names the option in error messages ("--query", "--pick" or
+    "--omit").
     """
     current = data
     for kind, step in tokens:
         if kind == "key":
             if not isinstance(current, dict):
                 raise QueryError(
-                    f"--query {path!r}: cannot get key {step!r} from "
+                    f"{flag} {path!r}: cannot get key {step!r} from "
                     f"{type(current).__name__} (expected object)")
             if step not in current:
-                raise QueryError(f"--query {path!r}: key {step!r} not found")
+                raise QueryError(f"{flag} {path!r}: key {step!r} not found")
             current = current[step]
         else:  # index
             if not isinstance(current, list):
                 raise QueryError(
-                    f"--query {path!r}: cannot index [{step}] into "
+                    f"{flag} {path!r}: cannot index [{step}] into "
                     f"{type(current).__name__} (expected array)")
             if step >= len(current):
                 raise QueryError(
-                    f"--query {path!r}: index [{step}] out of range "
+                    f"{flag} {path!r}: index [{step}] out of range "
                     f"(array length {len(current)})")
             current = current[step]
     return current
+
+
+def validate_pick_paths(picks, flag="--pick"):
+    """Reject duplicate, overlapping, or conflicting paths.
+
+    *picks* is a list of ``(path, tokens)`` pairs (see parse_query);
+    *flag* is "--pick" or "--omit", which share this validation and
+    differ only in the name used in error messages. Two paths
+    conflict when one is a prefix of the other (a duplicate is the
+    equal case: ``--pick a --pick a.b`` asks for a value and then
+    for part of it again; ``--omit a --omit a.b`` asks to remove a
+    value and then part of the already-removed value), or when,
+    under a shared prefix, one continues with a key and the other
+    with an index (``--pick a.b --pick a[0]`` would need ``a`` to be
+    both an object and an array). Both are usage errors — silently
+    merging them would hide which selection the user actually meant.
+    Raises QueryError; the caller reports it as exit 2, like a
+    malformed path.
+    """
+    for x in range(len(picks)):
+        for y in range(x + 1, len(picks)):
+            path_a, tokens_a = picks[x]
+            path_b, tokens_b = picks[y]
+            shared = 0
+            for token_a, token_b in zip(tokens_a, tokens_b):
+                if token_a[0] != token_b[0]:
+                    raise QueryError(
+                        f"{flag} paths {path_a!r} and {path_b!r} conflict: "
+                        f"one needs a value to be an object and the other "
+                        f"needs it to be an array")
+                if token_a != token_b:
+                    break
+                shared += 1
+            else:
+                # Every token of the shorter path matched: it is a
+                # prefix of the longer one (or they are identical).
+                if shared == min(len(tokens_a), len(tokens_b)):
+                    if len(tokens_a) == len(tokens_b):
+                        raise QueryError(
+                            f"{flag} path {path_a!r} is given twice")
+                    raise QueryError(
+                        f"{flag} paths {path_a!r} and {path_b!r} overlap: "
+                        f"one is already inside the other")
+
+
+def pick_paths(data, picks):
+    """Select several key paths from *data* as one document (--pick).
+
+    *picks* is a list of ``(path, tokens)`` pairs, already checked by
+    validate_pick_paths(). Each path is resolved like --query (a
+    missing key or out-of-range index raises QueryError naming the
+    --pick path), and the values are rebuilt into a fresh document
+    that keeps their structure: picking ``user.name``, ``user.age``
+    and ``city`` yields ``{"user": {"name": ..., "age": ...},
+    "city": ...}``, in pick order. Array indexes keep their
+    position, with None filling gaps nobody picked (picking ``xs[2]``
+    yields ``{"xs": [None, None, value]}``). Picked values are
+    deep-copied, so the result owns its structure.
+    """
+    values = [(tokens, extract_query(data, tokens, path, flag="--pick"))
+              for path, tokens in picks]
+    root = {} if picks[0][1][0][0] == "key" else []
+    for tokens, value in values:
+        current = root
+        for depth, (kind, step) in enumerate(tokens):
+            last = depth == len(tokens) - 1
+            if kind == "key":
+                if last:
+                    current[step] = copy.deepcopy(value)
+                else:
+                    if step not in current:
+                        current[step] = (
+                            {} if tokens[depth + 1][0] == "key" else [])
+                    current = current[step]
+            else:  # index
+                while len(current) <= step:
+                    current.append(None)
+                if last:
+                    current[step] = copy.deepcopy(value)
+                else:
+                    # A None here is a gap placeholder from an earlier
+                    # pick, never a picked value: validate_pick_paths
+                    # rejects picking an ancestor of another path, so
+                    # no picked leaf can sit where a container is
+                    # now needed.
+                    if current[step] is None:
+                        current[step] = (
+                            {} if tokens[depth + 1][0] == "key" else [])
+                    current = current[step]
+    return root
+
+
+def _omit_from(node, token_lists):
+    """Remove every path in *token_lists* from *node*; return the result.
+
+    Each entry is the remaining tokens of one --omit path below
+    *node*; an empty entry means *node* itself is omitted, which the
+    caller (the parent container) handles, so entries here are
+    non-empty. Paths are applied simultaneously against the original
+    structure: for an array, the indexes to delete and the sub-paths
+    under kept indexes all refer to original positions, and the
+    result is rebuilt without the deleted elements (later elements
+    shift down). Deleting one by one instead would make
+    ``--omit xs[0] --omit xs[2]`` remove the original first element
+    and then whatever had shifted into position 2 — not what was
+    asked. Dicts are mutated in place (the caller passes a deep
+    copy); arrays return a fresh list for the parent to store.
+    """
+    if isinstance(node, dict):
+        grouped: dict = {}
+        for tokens in token_lists:
+            grouped.setdefault(tokens[0][1], []).append(tokens[1:])
+        for key, rests in grouped.items():
+            if any(not rest for rest in rests):
+                del node[key]
+            else:
+                node[key] = _omit_from(node[key], rests)
+        return node
+    # Array: validate_pick_paths guarantees every first token here is
+    # an index (a key/index mix under one prefix is a conflict), and
+    # omit_paths resolved every path first, so indexes are in range.
+    grouped = {}
+    for tokens in token_lists:
+        grouped.setdefault(tokens[0][1], []).append(tokens[1:])
+    kept = []
+    for i, item in enumerate(node):
+        rests = grouped.get(i)
+        if rests is None:
+            kept.append(item)
+        elif any(not rest for rest in rests):
+            continue  # element omitted; later elements shift down
+        else:
+            kept.append(_omit_from(item, rests))
+    return kept
+
+
+def omit_paths(data, omits):
+    """Remove several key paths from *data* (--omit), returning a copy.
+
+    *omits* is a list of ``(path, tokens)`` pairs, already checked by
+    validate_pick_paths(..., flag="--omit"). Every path is resolved
+    against the original document first, like --query/--pick: a
+    missing key or out-of-range index raises QueryError naming the
+    --omit path, and nothing is removed. The removals then happen
+    simultaneously (see _omit_from), so array indexes always refer
+    to the original document. Omitting an object key deletes the
+    key; omitting an array element removes it and shifts later
+    elements down (no null gap, unlike --pick). A parent container
+    left empty stays. The input is not mutated: the result is built
+    from a deep copy. May raise RecursionError on a document nested
+    past Python's recursion limit; callers report that like any
+    other too-deep input.
+    """
+    for path, tokens in omits:
+        extract_query(data, tokens, path, flag="--omit")
+    result = copy.deepcopy(data)
+    return _omit_from(result, [tokens for _, tokens in omits])
 
 
 class FlattenError(ValueError):
@@ -761,7 +1043,7 @@ def load_schema_file(path):
     if raw.startswith("\ufeff"):
         raw = raw[1:]
     try:
-        schema = json.loads(raw, parse_constant=_reject_constant)
+        schema = _loads_json(raw)
     except json.JSONDecodeError as exc:
         raise SchemaError(f"schema file {path}: invalid JSON: {exc}")
     _validate_schema(schema)
@@ -1072,13 +1354,13 @@ def compute_stats(data, size_bytes):
 
 
 def process_jsonl(raw, args, query_tokens=None, out_lines=None,
-                  schema=None):
+                  schema=None, picks=None, omits=None):
     """Process JSON Lines input.
 
     Blank lines are skipped. Each non-blank line is parsed on its own;
     a bad line is reported on stderr with its line number and does not
-    stop the rest of the file. With --query, a line whose document does
-    not resolve the path is reported the same way. With *schema* given
+    stop the rest of the file. With --query/--pick, a line whose
+    document does not resolve the path is reported the same way. With *schema* given
     (--validate-schema-lite), each line is validated instead of
     printed: a valid line prints nothing (like --check) and a line with
     violations is reported per violation on stderr. Returns 0 if every
@@ -1121,6 +1403,25 @@ def process_jsonl(raw, args, query_tokens=None, out_lines=None,
                 print(f"error: line {lineno}: {exc}", file=sys.stderr)
                 had_error = True
                 continue
+        if picks is not None:
+            try:
+                data = pick_paths(data, picks)
+            except QueryError as exc:
+                print(f"error: line {lineno}: {exc}", file=sys.stderr)
+                had_error = True
+                continue
+        if omits is not None:
+            try:
+                data = omit_paths(data, omits)
+            except QueryError as exc:
+                print(f"error: line {lineno}: {exc}", file=sys.stderr)
+                had_error = True
+                continue
+            except RecursionError:
+                print(f"error: line {lineno}: invalid JSON: document is "
+                      f"nested too deeply", file=sys.stderr)
+                had_error = True
+                continue
         if schema is not None:
             # Schema mode prints nothing for a valid line (like
             # --check); violations are reported per line on stderr
@@ -1146,7 +1447,8 @@ def process_jsonl(raw, args, query_tokens=None, out_lines=None,
                 continue
         if args.stats:
             try:
-                if query_tokens is not None:
+                if (query_tokens is not None or picks is not None
+                        or omits is not None):
                     size = len(_escape_lone_surrogates(json.dumps(
                         data, ensure_ascii=False,
                         separators=(",", ":"))).encode("utf-8"))
@@ -1298,6 +1600,43 @@ def main(argv=None):
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+    picks = None
+    if args.pick is not None:
+        if args.query is not None:
+            print("error: --pick cannot be combined with --query "
+                  "(both extract a sub-value; --pick selects several "
+                  "paths at once, --query exactly one)",
+                  file=sys.stderr)
+            return 2
+        try:
+            picks = [(path, parse_query(path, flag="--pick"))
+                     for path in args.pick]
+            validate_pick_paths(picks)
+        except QueryError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    omits = None
+    if args.omit is not None:
+        if args.query is not None:
+            print("error: --omit cannot be combined with --query "
+                  "(--query extracts one value, --omit removes paths "
+                  "from the whole document)", file=sys.stderr)
+            return 2
+        if args.pick is not None:
+            print("error: --omit cannot be combined with --pick "
+                  "(--pick selects the paths to keep, --omit the "
+                  "paths to remove; use one or the other)",
+                  file=sys.stderr)
+            return 2
+        try:
+            omits = [(path, parse_query(path, flag="--omit"))
+                     for path in args.omit]
+            validate_pick_paths(omits, flag="--omit")
+        except QueryError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
     schema = None
     if args.validate_schema_lite is not None:
         # Schema validation prints its own verdict, not formatted
@@ -1345,6 +1684,10 @@ def main(argv=None):
         conflicts = []
         if args.query is not None:
             conflicts.append("--query")
+        if args.pick is not None:
+            conflicts.append("--pick")
+        if args.omit is not None:
+            conflicts.append("--omit")
         if args.jsonl:
             conflicts.append("--jsonl")
         if args.check:
@@ -1396,8 +1739,8 @@ def main(argv=None):
 
     if args.in_place:
         # Rewriting only makes sense for a file; --check validates
-        # without output and --query extracts a sub-value, so neither
-        # combines with replacing the file.
+        # without output and --query/--pick extract a sub-value, so
+        # none of them combines with replacing the file.
         if args.input is None:
             print("error: --in-place needs a FILE (input is stdin)",
                   file=sys.stderr)
@@ -1410,6 +1753,11 @@ def main(argv=None):
             print("error: --in-place cannot be combined with --query "
                   "(it would replace the file with the extracted value)",
                   file=sys.stderr)
+            return 2
+        if args.pick is not None:
+            print("error: --in-place cannot be combined with --pick "
+                  "(it would replace the file with only the picked "
+                  "paths)", file=sys.stderr)
             return 2
         if args.stats:
             print("error: --in-place cannot be combined with --stats "
@@ -1440,14 +1788,16 @@ def main(argv=None):
             if args.in_place:
                 out_lines: list[str] = []
                 code = process_jsonl(raw, args, query_tokens, out_lines,
-                                     schema=schema)
+                                     schema=schema, picks=picks,
+                                     omits=omits)
                 if code == 0:
                     # Only rewrite when every line was valid; a bad line
                     # leaves the file untouched rather than half-rewritten.
                     _write_in_place(args.input,
                                     "".join(line + "\n" for line in out_lines))
                 return code
-            return process_jsonl(raw, args, query_tokens, schema=schema)
+            return process_jsonl(raw, args, query_tokens, schema=schema,
+                                 picks=picks, omits=omits)
 
         if not raw.strip():
             print("error: invalid JSON: empty input", file=sys.stderr)
@@ -1477,6 +1827,24 @@ def main(argv=None):
             print(f"error: {exc}", file=sys.stderr)
             return 1
 
+    if picks is not None:
+        try:
+            data = pick_paths(data, picks)
+        except QueryError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+    if omits is not None:
+        try:
+            data = omit_paths(data, omits)
+        except QueryError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        except RecursionError:
+            print("error: invalid JSON: document is nested too deeply",
+                  file=sys.stderr)
+            return 1
+
     if args.flatten:
         try:
             data = flatten_json(data)
@@ -1503,7 +1871,8 @@ def main(argv=None):
         return 0
 
     if args.stats:
-        if query_tokens is not None or args.merge is not None:
+        if (query_tokens is not None or picks is not None
+                or omits is not None or args.merge is not None):
             # The summary describes the extracted/merged value; its size
             # is the byte length of that value serialized as compact JSON.
             size = len(_escape_lone_surrogates(json.dumps(
