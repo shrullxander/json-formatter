@@ -1741,5 +1741,254 @@ class TestHugeIntegerLiteral(unittest.TestCase):
 
 
 
+
+class TestKeysValuesOnly(unittest.TestCase):
+    """--keys-only / --values-only (v1.14.0): top-level keys/values
+    of an object as an array."""
+
+    DOC = '{"b": 2, "a": {"x": 1}, "c": [3]}'
+
+    def test_unit_order_sort_and_empty(self):
+        data = {"b": 2, "a": 1}
+        self.assertEqual(jf.keys_or_values(data, "keys"), ["b", "a"])
+        self.assertEqual(jf.keys_or_values(data, "values"), [2, 1])
+        self.assertEqual(
+            jf.keys_or_values(data, "keys", sort_keys=True), ["a", "b"])
+        # Values follow sorted-key order, staying consistent with keys.
+        self.assertEqual(
+            jf.keys_or_values(data, "values", sort_keys=True), [1, 2])
+        self.assertEqual(jf.keys_or_values({}, "keys"), [])
+        self.assertEqual(jf.keys_or_values({}, "values"), [])
+
+    def test_unit_nested_kept_whole_and_detached(self):
+        data = {"a": {"x": [1]}, "b": 2}
+        values = jf.keys_or_values(data, "values")
+        self.assertEqual(values, [{"x": [1]}, 2])
+        values[0]["x"].append(99)
+        self.assertEqual(data, {"a": {"x": [1]}, "b": 2})
+
+    def test_unit_non_object_and_bad_mode(self):
+        for data in ([1, 2], "x", 5, 1.5, True, None):
+            for mode in ("keys", "values"):
+                with self.assertRaisesRegex(
+                        jf.KeysValuesError,
+                        f"--{mode}-only: top-level value must be a "
+                        f"JSON object"):
+                    jf.keys_or_values(data, mode)
+        with self.assertRaisesRegex(ValueError, "unknown mode"):
+            jf.keys_or_values({}, "entries")
+
+    def test_cli_keys_and_values_document_order(self):
+        code, out, err = run_cli("--keys-only", "--minify",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.strip(), '["b","a","c"]')
+        code, out, err = run_cli("--values-only", "--minify",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), [2, {"x": 1}, [3]])
+        code, out, err = run_cli("--keys-only", stdin='{}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), [])
+
+    def test_cli_sort_keys_orders_keys_and_values(self):
+        code, out, err = run_cli("--keys-only", "--sort-keys",
+                                 "--minify", stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.strip(), '["a","b","c"]')
+        code, out, err = run_cli("--values-only", "--sort-keys",
+                                 "--minify", stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), [{"x": 1}, 2, [3]])
+
+    def test_cli_array_and_scalars_are_exit_1(self):
+        for flag in ("--keys-only", "--values-only"):
+            for stdin, kind in (("[1, 2]", "array"), ('"x"', "string"),
+                                ("5", "number"), ("true", "boolean"),
+                                ("null", "null")):
+                code, out, err = run_cli(flag, stdin=stdin)
+                self.assertEqual(code, 1, msg=(flag, stdin))
+                self.assertIn(
+                    f"{flag}: top-level value must be a JSON object "
+                    f"(got {kind})", err)
+                self.assertEqual(out, "")
+                self.assertNotIn("Traceback", err)
+
+    def test_cli_mutually_exclusive_exit_2(self):
+        code, out, err = run_cli("--keys-only", "--values-only",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 2)
+        self.assertIn("--keys-only cannot be combined with "
+                      "--values-only", err)
+        self.assertEqual(out, "")
+
+    def test_cli_composes_with_query_pick_omit_flatten(self):
+        doc = '{"user": {"name": "ada", "age": 36}, "city": "Paris"}'
+        code, out, err = run_cli("--query", "user", "--keys-only",
+                                 "--minify", stdin=doc)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), ["name", "age"])
+        # Querying down to a scalar then taking keys is still exit 1.
+        code, out, err = run_cli("--query", "city", "--keys-only",
+                                 stdin=doc)
+        self.assertEqual(code, 1)
+        self.assertIn("(got string)", err)
+        code, out, err = run_cli("--pick", "user.name", "--pick",
+                                 "city", "--values-only", "--minify",
+                                 stdin=doc)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), [{"name": "ada"}, "Paris"])
+        code, out, err = run_cli("--omit", "city", "--keys-only",
+                                 "--minify", stdin=doc)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), ["user"])
+        code, out, err = run_cli("--flatten", "--keys-only",
+                                 "--sort-keys", "--minify", stdin=doc)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out),
+                         ["city", "user.age", "user.name"])
+
+    def test_cli_composes_with_jsonl_per_line(self):
+        code, out, err = run_cli(
+            "--jsonl", "--keys-only", "--minify",
+            stdin='{"b": 1, "a": 2}\n[1]\n{"c": 3}\n')
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '["b","a"]\n["c"]\n')
+        self.assertIn("line 2", err)
+        self.assertIn("--keys-only", err)
+        code, out, err = run_cli(
+            "--jsonl", "--values-only", "--sort-keys", "--minify",
+            stdin='{"b": 1, "a": 2}\n{"c": 3}\n')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out, "[2,1]\n[3]\n")
+
+    def test_cli_composes_with_merge_stats_check_color(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = _write_json(d, "a.json", {"x": 1, "y": 2})
+            b = _write_json(d, "b.json", {"y": 9, "z": 3})
+            code, out, err = run_cli("--merge", a, b, "--values-only",
+                                     "--sort-keys", "--minify")
+            self.assertEqual(code, 0, msg=err)
+            self.assertEqual(json.loads(out), [1, 9, 3])
+        code, out, err = run_cli("--keys-only", "--stats",
+                                 stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        stats = json.loads(out)
+        self.assertEqual(stats["top_level_type"], "array")
+        self.assertEqual(stats["key_count"], 0)
+        self.assertEqual(stats["value_types"]["string"], 3)
+        # Size of the resulting array serialized compactly.
+        self.assertEqual(stats["size_bytes"], len('["b","a","c"]'))
+        code, out, err = run_cli("--keys-only", "--check",
+                                 stdin=self.DOC)
+        self.assertEqual((code, out), (0, ""))
+        code, out, err = run_cli("--values-only", "--check",
+                                 stdin="[1]")
+        self.assertEqual(code, 1)
+        self.assertIn("--values-only", err)
+        code, out, err = run_cli("--keys-only", "--color",
+                                 "--minify", stdin=self.DOC)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(strip_ansi(out).strip(), '["b","a","c"]')
+        code, out, err = run_cli("--keys-only", "--indent", "4",
+                                 stdin='{"a": 1}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn('    "a"', out)
+        # Tolerant parsing and dup-key warnings still apply first.
+        code, out, err = run_cli("--keys-only", "--tolerant",
+                                 "--dup-keys", "--minify",
+                                 stdin='{"a": 1, "a": 2,}')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), ["a"])
+        self.assertIn("duplicate key 'a'", err)
+
+    def test_cli_conflicts_with_diff_in_place_schema_exit_2(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = _write_json(d, "a.json", {"x": 1})
+            b = _write_json(d, "b.json", {"x": 1})
+            schema = _write_json(d, "schema.json",
+                                 {"required": ["x"]})
+            for flag in ("--keys-only", "--values-only"):
+                code, _, err = run_cli("--diff", a, b, flag)
+                self.assertEqual(code, 2, msg=flag)
+                self.assertIn(f"--diff cannot be combined with {flag}",
+                              err)
+                code, _, err = run_cli(
+                    flag, "--validate-schema-lite", schema,
+                    stdin='{"x": 1}')
+                self.assertEqual(code, 2, msg=flag)
+                self.assertIn("--validate-schema-lite cannot be "
+                              f"combined with {flag}", err)
+                p = Path(d) / "data.json"
+                p.write_text('{"x": 1}', encoding="utf-8")
+                code, _, err = run_cli(str(p), flag, "--in-place")
+                self.assertEqual(code, 2, msg=flag)
+                self.assertIn(f"--in-place cannot be combined with "
+                              f"{flag}", err)
+                self.assertEqual(p.read_text(encoding="utf-8"),
+                                 '{"x": 1}')
+
+
+class TestFloatOverflow(unittest.TestCase):
+    """v1.14.0 fix: a number literal that overflows a float (1e999)
+    used to parse to infinity and be re-emitted as the invalid JSON
+    Infinity, while --check passed it."""
+
+    def test_cli_overflow_is_clean_exit_1(self):
+        for stdin in ("1e999", "-1e999", '{"a": 1e999}', "[1e400]"):
+            code, out, err = run_cli(stdin=stdin)
+            self.assertEqual(code, 1, msg=stdin)
+            self.assertIn("number literal out of range", err)
+            self.assertEqual(out, "")
+            self.assertNotIn("Traceback", err)
+            code, out, err = run_cli("--check", stdin=stdin)
+            self.assertEqual(code, 1, msg=stdin)
+            self.assertEqual(out, "")
+
+    def test_cli_large_finite_and_underflow_still_parse(self):
+        code, out, err = run_cli(stdin="1e308")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), 1e308)
+        code, out, err = run_cli(stdin="1.7976931348623157e308")
+        self.assertEqual(code, 0, msg=err)
+        code, out, err = run_cli(stdin="1e-999")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), 0.0)
+
+    def test_cli_overflow_jsonl_line_reported_rest_continue(self):
+        code, out, err = run_cli(
+            "--jsonl", "--minify",
+            stdin='{"a": 1}\n1e999\n{"b": 2}\n')
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '{"a":1}\n{"b":2}\n')
+        self.assertIn("line 2", err)
+        self.assertIn("out of range", err)
+        self.assertNotIn("Infinity", out)
+
+    def test_cli_overflow_in_diff_and_schema_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "old.json"
+            new = Path(d) / "new.json"
+            old.write_text('{"a": 1e999}', encoding="utf-8")
+            new.write_text('{"a": 1}', encoding="utf-8")
+            code, out, err = run_cli("--diff", str(old), str(new))
+            self.assertEqual(code, 1)
+            self.assertIn("invalid JSON", err)
+            schema = Path(d) / "schema.json"
+            schema.write_text('{"types": {"a": 1e999}}',
+                              encoding="utf-8")
+            code, out, err = run_cli("--validate-schema-lite",
+                                     str(schema), stdin='{"a": 1}')
+            self.assertEqual(code, 2)
+            self.assertIn("invalid JSON", err)
+
+    def test_unit_parse_json_rejects_overflow(self):
+        with self.assertRaisesRegex(json.JSONDecodeError,
+                                    "out of range"):
+            jf.parse_json('{"a": 1e999}')
+        data, _ = jf.parse_json('{"a": 1e308}')
+        self.assertEqual(data, {"a": 1e308})
+
+
 if __name__ == "__main__":
     unittest.main()

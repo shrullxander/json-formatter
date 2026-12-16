@@ -7,6 +7,8 @@ Usage:
     python json_formatter.py [FILE] --query a.b[0]
     python json_formatter.py [FILE] --pick a.b --pick c[0]
     python json_formatter.py [FILE] --omit a.b --omit c[0]
+    python json_formatter.py [FILE] --keys-only
+    python json_formatter.py [FILE] --values-only
     python json_formatter.py [FILE] --dup-keys
     python json_formatter.py FILE --in-place
     python json_formatter.py [FILE] --stats
@@ -22,7 +24,8 @@ If FILE is omitted, JSON is read from stdin. Output goes to stdout.
 With --in-place, the input FILE is rewritten with the formatted
 output (atomically: a temp file in the same directory, then renamed
 over the original, keeping its permissions). It needs a FILE, not
-stdin, and cannot be combined with --check, --query, --pick, or --diff (but
+stdin, and cannot be combined with --check, --query, --pick, --keys-only,
+--values-only, or --diff (but
 --omit does combine: the file keeps everything except the omitted
 paths). In
 --jsonl mode the file is only rewritten when every line is valid; a
@@ -31,7 +34,11 @@ bad line leaves the file untouched and exits 1.
 Strict JSON: NaN, Infinity, and -Infinity are rejected as invalid
 input. Python's json module accepts them by default, but they are not
 valid JSON, and a validator that passes them (or re-emits them) is
-lying about the document.
+lying about the document. A number literal that overflows a float
+(``1e999``) is rejected the same way (v1.14.0 fix): it used to parse
+to infinity and be re-emitted as the invalid JSON ``Infinity``, so
+--check passed a document whose formatted output this tool itself
+would reject.
 
 With --jsonl, input is JSON Lines: one JSON document per line. Blank lines
 are skipped; a line that fails to parse is reported on stderr with its line
@@ -58,6 +65,7 @@ with --minify, --sort-keys, --indent, --color, --jsonl (per line),
 --merge (picked from the merged document), --tolerant, --dup-keys,
 --flatten (the pick runs first, then the result is flattened),
 --stats (the summary describes the picked value),
+--keys-only/--values-only (applied to the picked document),
 --validate-schema-lite (the picked value is validated) and --check
 (every picked path must resolve); it cannot be combined with --query
 (both extract a sub-value), --diff, or --in-place (which would
@@ -81,11 +89,34 @@ error (exit 2), also like --pick. It composes with --minify,
 (omitted from the merged document), --tolerant, --dup-keys,
 --flatten (the omit runs first, then the result is flattened),
 --stats (the summary describes the document after omitting),
+--keys-only/--values-only (applied after omitting),
 --validate-schema-lite (the document after omitting is validated),
 --check (every omitted path must resolve) and --in-place (the file
 is rewritten without the omitted paths — handy for redacting a
 secret key); it cannot be combined with --pick or --query (select
 or remove, not both) or --diff — exit 2.
+
+With --keys-only / --values-only (v1.14.0), an object document is
+replaced by an array of its top-level keys / values, in document
+order: ``{"b": 2, "a": 1}`` gives ``["b", "a"]`` / ``[2, 1]``. Only
+the top level is touched — nested objects inside the values are kept
+whole. With --sort-keys the keys come out sorted, and the values come
+out in sorted-key order (``[1, 2]`` above), so the two flags stay
+consistent with each other. An empty object gives ``[]``. A top-level
+array or scalar has no keys/values to take, so it is an error (exit
+1; per line in --jsonl mode, the rest still process) rather than a
+silently invented answer. The transform runs after --query/--pick/
+--omit, --merge and --flatten, so ``--query user --keys-only`` lists
+the keys of the extracted object and ``--flatten --keys-only`` lists
+the flattened dot-notation keys; it composes with --minify,
+--sort-keys, --indent, --color, --jsonl (per line), --tolerant,
+--dup-keys, --stats (the summary describes the resulting array) and
+--check (the document must be an object). --keys-only and
+--values-only cannot be combined with each other, and neither can be
+combined with --diff, --in-place (which would replace the file with
+only the keys/values, losing the rest) or --validate-schema-lite
+(whose schemas describe objects, and the result is always an array)
+— exit 2.
 
 With --dup-keys, duplicate object keys are reported as warnings on
 stderr (``warning: duplicate key "a" at $.obj (kept last value)``) —
@@ -115,9 +146,10 @@ paths that flatten to the same key (``{"a.b": 1, "a": {"b": 2}}``)
 are an error instead of one value silently overwriting the other.
 It composes with --query/--pick (the extraction runs first, then the
 extracted value is flattened), --jsonl (per line), --minify/--sort-keys/--indent,
---in-place (which writes the flattened form back) and --stats (whose
-summary then describes the flattened value); it cannot be combined
-with --diff. An empty-string key keeps its own segment: ``{"": {"a":
+--in-place (which writes the flattened form back), --stats (whose
+summary then describes the flattened value) and
+--keys-only/--values-only (applied to the flattened object); it
+cannot be combined with --diff. An empty-string key keeps its own segment: ``{"": {"a":
 1}}`` flattens to ``{".a": 1}``, not ``{"a": 1}`` — the empty key used
 to vanish, silently merging its contents into the top level and
 reporting a spurious collision against a real top-level ``"a"``.
@@ -129,8 +161,8 @@ not concatenated. Each input's top level must be a JSON object
 (anything else is a usage error, exit 2, naming the file); a missing,
 unreadable, or invalid file is reported like any other bad input
 (exit 1). The merged result is then handled like a single document:
---minify, --sort-keys, --indent, --stats, --query, --pick and --check
-all apply to it. --merge cannot be combined with --jsonl, --diff or
+--minify, --sort-keys, --indent, --stats, --query, --pick,
+--keys-only/--values-only and --check all apply to it. --merge cannot be combined with --jsonl, --diff or
 --in-place, and takes its files as its own arguments (do not also
 pass a positional FILE).
 
@@ -138,8 +170,8 @@ With --stats, a summary of the document is printed instead of the
 formatted JSON: the top-level type, the total number of object keys
 at every depth, the maximum nesting depth, a count of values by JSON
 type, and the size in bytes. In --jsonl mode one compact summary line
-is printed per document; with --query/--pick the summary describes
-the extracted value. --stats cannot be combined with --check, --diff, or
+is printed per document; with --query/--pick/--keys-only/--values-only
+the summary describes the extracted/transformed value. --stats cannot be combined with --check, --diff, or
 --in-place.
 
 With --diff OLD.json NEW.json, the two files are compared structurally
@@ -167,7 +199,8 @@ with --query/--pick (the extracted value is validated), --jsonl (each line
 is validated, violations reported with line numbers, valid lines
 print nothing), --merge (the merged document is validated),
 --tolerant and --dup-keys; it cannot be combined with --diff,
---check, --stats, --flatten, --in-place, --minify, --sort-keys, or
+--check, --stats, --flatten, --keys-only, --values-only, --in-place,
+--minify, --sort-keys, or
 a non-default --indent. A missing, unreadable, invalid, or
 malformed schema file is a usage error (exit 2) naming the file.
 
@@ -179,7 +212,8 @@ coloured, even on a terminal, and with the flag it is coloured even when
 stdout is a pipe (so ``--color | less -R`` works) — except that the
 NO_COLOR environment variable, set to any value including empty,
 disables it, per the NO_COLOR convention. It composes with --minify,
---sort-keys, --indent, --jsonl, --query, --pick, --flatten and --merge; it
+--sort-keys, --indent, --jsonl, --query, --pick, --omit, --flatten,
+--keys-only/--values-only and --merge; it
 cannot be combined with --check, --stats, --diff, --in-place or
 --validate-schema-lite (exit 2), since those do not print formatted
 JSON to stdout and colour would either be silently ignored or, worse,
@@ -187,19 +221,20 @@ written into the file by --in-place.
 
 Exit codes:
     0  success (or valid JSON with --check; identical documents with --diff; a document passing --validate-schema-lite)
-    1  invalid JSON / unreadable input (in --jsonl mode: at least one line invalid); also a document that violates --validate-schema-lite
-    2  argument error (argparse default); also a --merge input whose top level is not a JSON object, fewer than two --merge files, a --merge/--diff/--in-place conflict, a --pick conflict (with --query/--diff/--in-place, or duplicate/overlapping/conflicting paths), an --omit conflict (with --query/--pick/--diff, or duplicate/overlapping/conflicting paths), a --validate-schema-lite conflict, a --color conflict, or a missing/invalid/malformed schema file
+    1  invalid JSON / unreadable input (in --jsonl mode: at least one line invalid); also a document that violates --validate-schema-lite, or a non-object document given --keys-only/--values-only
+    2  argument error (argparse default); also a --merge input whose top level is not a JSON object, fewer than two --merge files, a --merge/--diff/--in-place conflict, a --pick conflict (with --query/--diff/--in-place, or duplicate/overlapping/conflicting paths), an --omit conflict (with --query/--pick/--diff, or duplicate/overlapping/conflicting paths), a --validate-schema-lite conflict, a --color conflict, --keys-only combined with --values-only/--diff/--in-place/--validate-schema-lite (likewise --values-only), or a missing/invalid/malformed schema file
 """
 
 import argparse
 import copy
 import json
+import math
 import os
 import signal
 import sys
 import tempfile
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 # Die quietly with SIGPIPE (exit 141) when downstream closes the pipe,
 # like a normal Unix tool, instead of a BrokenPipeError traceback.
@@ -265,8 +300,9 @@ def parse_args(argv=None):
              "(--pick a --pick a.b) or conflicting (--pick a.b "
              "--pick a[0]) paths are a usage error; composes with "
              "--minify, --sort-keys, --indent, --color, --jsonl, "
-             "--merge, --flatten, --stats, --validate-schema-lite "
-             "and --check; cannot be combined with --query, --diff "
+             "--merge, --flatten, --stats, --validate-schema-lite, "
+             "--keys-only/--values-only and --check; cannot be "
+             "combined with --query, --diff "
              "or --in-place",
     )
     parser.add_argument(
@@ -283,8 +319,36 @@ def parse_args(argv=None):
              "conflicting (--omit a.b --omit a[0]) paths are a usage "
              "error; composes with --minify, --sort-keys, --indent, "
              "--color, --jsonl, --merge, --flatten, --stats, "
-             "--validate-schema-lite, --check and --in-place; "
+             "--validate-schema-lite, --keys-only/--values-only, "
+             "--check and --in-place; "
              "cannot be combined with --query, --pick or --diff",
+    )
+    parser.add_argument(
+        "--keys-only",
+        action="store_true",
+        help="print only the top-level object's keys, as an array, "
+             "in document order (sorted with --sort-keys); nested "
+             "values are untouched; a top-level array or scalar is "
+             "an error (exit 1, per line in --jsonl mode); runs "
+             "after --query/--pick/--omit, --merge and --flatten; "
+             "composes with --minify, --sort-keys, --indent, "
+             "--color, --jsonl, --stats and --check; cannot be "
+             "combined with --values-only, --diff, --in-place or "
+             "--validate-schema-lite",
+    )
+    parser.add_argument(
+        "--values-only",
+        action="store_true",
+        help="print only the top-level object's values, as an array, "
+             "in document order (in sorted-key order with "
+             "--sort-keys); nested values are kept whole; a "
+             "top-level array or scalar is an error (exit 1, per "
+             "line in --jsonl mode); runs after --query/--pick/"
+             "--omit, --merge and --flatten; composes with "
+             "--minify, --sort-keys, --indent, --color, --jsonl, "
+             "--stats and --check; cannot be combined with "
+             "--keys-only, --diff, --in-place or "
+             "--validate-schema-lite",
     )
     parser.add_argument(
         "--diff",
@@ -307,7 +371,8 @@ def parse_args(argv=None):
         action="store_true",
         help="rewrite the input FILE with the formatted output instead "
              "of printing it (needs a FILE, not stdin; cannot be "
-             "combined with --check, --query, or --diff)",
+             "combined with --check, --query, --pick, --keys-only, "
+             "--values-only, --stats, or --diff)",
     )
     parser.add_argument(
         "--stats",
@@ -342,7 +407,8 @@ def parse_args(argv=None):
              "one document (later files win on scalar conflicts; "
              "nested objects merge recursively; lists are replaced, "
              "not concatenated); composes with --minify, --sort-keys, "
-             "--indent, --stats, --query and --check; cannot be "
+             "--indent, --stats, --query, --pick, --omit, "
+             "--keys-only/--values-only and --check; cannot be "
              "combined with --jsonl, --diff or --in-place",
     )
     parser.add_argument(
@@ -356,8 +422,9 @@ def parse_args(argv=None):
              "as a type); prints \"valid\" or one violation per line "
              "(exit 1); composes with --query, --jsonl, --merge, "
              "--tolerant and --dup-keys; cannot be combined with "
-             "--diff, --check, --stats, --flatten, --in-place, "
-             "--minify, --sort-keys or a non-default --indent",
+             "--diff, --check, --stats, --flatten, --keys-only, "
+             "--values-only, --in-place, --minify, --sort-keys or "
+             "a non-default --indent",
     )
     parser.add_argument(
         "--color",
@@ -501,6 +568,27 @@ def strip_trailing_commas(raw: str) -> str:
     return "".join(out)
 
 
+def _parse_float(text):
+    """Parse a JSON number literal as a float, rejecting overflow.
+
+    ``1e999`` is a syntactically valid JSON number, but float()
+    overflows it to infinity, and json.dumps then re-emits it as
+    ``Infinity`` — invalid JSON that this tool itself rejects on
+    re-read (v1.14.0 fix: --check used to pass ``1e999`` while the
+    formatted output was ``Infinity``). Reject it like the literal
+    constants (see _reject_constant) instead of lying about the
+    document. The literal is not echoed: it can be arbitrarily long.
+    Underflow (``1e-999`` -> 0.0) stays accepted, as with any float
+    precision loss.
+    """
+    value = float(text)
+    if math.isinf(value):
+        raise json.JSONDecodeError(
+            "number literal out of range: it overflows to Infinity, "
+            "which is not valid JSON", text, 0)
+    return value
+
+
 def _loads_json(raw, **kwargs):
     """json.loads with strict constants and a clean huge-integer error.
 
@@ -514,7 +602,8 @@ def _loads_json(raw, **kwargs):
     The literal itself is not echoed (it is thousands of digits).
     """
     try:
-        return json.loads(raw, parse_constant=_reject_constant, **kwargs)
+        return json.loads(raw, parse_constant=_reject_constant,
+                          parse_float=_parse_float, **kwargs)
     except json.JSONDecodeError:
         raise
     except ValueError:
@@ -807,6 +896,41 @@ def omit_paths(data, omits):
         extract_query(data, tokens, path, flag="--omit")
     result = copy.deepcopy(data)
     return _omit_from(result, [tokens for _, tokens in omits])
+
+
+class KeysValuesError(ValueError):
+    """--keys-only/--values-only given a non-object top-level value."""
+
+
+def keys_or_values(data, mode, sort_keys=False):
+    """Return the top-level keys or values of an object as a list.
+
+    *mode* is "keys" or "values" (--keys-only / --values-only).
+    Document order is kept; with *sort_keys* the keys are sorted and
+    the values follow sorted-key order, so the two modes stay
+    consistent under --sort-keys (the output array itself has no
+    keys for format_json's sort_keys to order). Only the top level
+    is touched: nested objects inside the values are kept whole,
+    and the values are deep-copied so the result owns its structure
+    (like pick_paths). An empty object gives []. Anything that is
+    not an object — array or scalar — raises KeysValuesError: it
+    has no keys/values to take, and inventing an answer (indexes?
+    an empty list?) would silently hide a wrong-shaped document.
+    May raise RecursionError deep-copying a too-deep value; callers
+    report that like any other too-deep input.
+    """
+    if mode not in ("keys", "values"):
+        raise ValueError(f"unknown mode {mode!r}: expected 'keys' "
+                         f"or 'values'")
+    if not isinstance(data, dict):
+        raise KeysValuesError(
+            f"--{mode}-only: top-level value must be a JSON object "
+            f"(got {_top_level_type(data)})")
+    items = (sorted(data.items(), key=lambda item: item[0])
+             if sort_keys else data.items())
+    if mode == "keys":
+        return [key for key, _ in items]
+    return [copy.deepcopy(value) for _, value in items]
 
 
 class FlattenError(ValueError):
@@ -1445,10 +1569,30 @@ def process_jsonl(raw, args, query_tokens=None, out_lines=None,
                       f"nested too deeply", file=sys.stderr)
                 had_error = True
                 continue
+        if args.keys_only or args.values_only:
+            # After --query/--pick/--omit/--flatten, before --stats
+            # and the --check print suppression, so --check also
+            # verifies the (transformed) document is an object.
+            # --validate-schema-lite is rejected with these flags in
+            # main(), so the schema branch above never sees them.
+            try:
+                data = keys_or_values(
+                    data, "keys" if args.keys_only else "values",
+                    sort_keys=args.sort_keys)
+            except KeysValuesError as exc:
+                print(f"error: line {lineno}: {exc}", file=sys.stderr)
+                had_error = True
+                continue
+            except RecursionError:
+                print(f"error: line {lineno}: invalid JSON: document is "
+                      f"nested too deeply", file=sys.stderr)
+                had_error = True
+                continue
         if args.stats:
             try:
                 if (query_tokens is not None or picks is not None
-                        or omits is not None):
+                        or omits is not None or args.keys_only
+                        or args.values_only):
                     size = len(_escape_lone_surrogates(json.dumps(
                         data, ensure_ascii=False,
                         separators=(",", ":"))).encode("utf-8"))
@@ -1569,6 +1713,12 @@ def main(argv=None):
         print("error: --indent must be >= 0", file=sys.stderr)
         return 2
 
+    if args.keys_only and args.values_only:
+        print("error: --keys-only cannot be combined with "
+              "--values-only (print the keys or the values, not both)",
+              file=sys.stderr)
+        return 2
+
     if args.color:
         # --color only colourizes formatted JSON printed to stdout.
         # The modes below print something else (or nothing, or write
@@ -1652,6 +1802,10 @@ def main(argv=None):
             conflicts.append("--stats")
         if args.flatten:
             conflicts.append("--flatten")
+        if args.keys_only:
+            conflicts.append("--keys-only")
+        if args.values_only:
+            conflicts.append("--values-only")
         if args.in_place:
             conflicts.append("--in-place")
         if args.minify:
@@ -1688,6 +1842,10 @@ def main(argv=None):
             conflicts.append("--pick")
         if args.omit is not None:
             conflicts.append("--omit")
+        if args.keys_only:
+            conflicts.append("--keys-only")
+        if args.values_only:
+            conflicts.append("--values-only")
         if args.jsonl:
             conflicts.append("--jsonl")
         if args.check:
@@ -1763,6 +1921,16 @@ def main(argv=None):
             print("error: --in-place cannot be combined with --stats "
                   "(--stats prints a summary instead of formatted JSON)",
                   file=sys.stderr)
+            return 2
+        if args.keys_only:
+            print("error: --in-place cannot be combined with "
+                  "--keys-only (it would replace the file with only "
+                  "the keys, losing the values)", file=sys.stderr)
+            return 2
+        if args.values_only:
+            print("error: --in-place cannot be combined with "
+                  "--values-only (it would replace the file with only "
+                  "the values, losing the keys)", file=sys.stderr)
             return 2
 
     if args.stats and args.check:
@@ -1856,6 +2024,24 @@ def main(argv=None):
                   file=sys.stderr)
             return 1
 
+    if args.keys_only or args.values_only:
+        # After --query/--pick/--omit/--merge/--flatten, before
+        # --check/--stats, so --check verifies the transformed
+        # document is an object and --stats describes the resulting
+        # array. --validate-schema-lite is rejected with these
+        # flags above, so the schema branch never sees them.
+        try:
+            data = keys_or_values(
+                data, "keys" if args.keys_only else "values",
+                sort_keys=args.sort_keys)
+        except KeysValuesError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        except RecursionError:
+            print("error: invalid JSON: document is nested too deeply",
+                  file=sys.stderr)
+            return 1
+
     if schema is not None:
         violations = validate_against_schema(data, schema)
         if not violations:
@@ -1872,7 +2058,8 @@ def main(argv=None):
 
     if args.stats:
         if (query_tokens is not None or picks is not None
-                or omits is not None or args.merge is not None):
+                or omits is not None or args.merge is not None
+                or args.keys_only or args.values_only):
             # The summary describes the extracted/merged value; its size
             # is the byte length of that value serialized as compact JSON.
             size = len(_escape_lone_surrogates(json.dumps(

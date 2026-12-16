@@ -62,6 +62,12 @@ echo '{"user": {"name": "ada", "age": 36, "pw": "x"}, "city": "Paris"}' | python
 #   "city": "Paris"
 # }
 
+# Top-level keys / values of an object, as an array
+echo '{"b": 2, "a": 1}' | python json_formatter.py --keys-only --minify
+# ["b","a"]
+echo '{"b": 2, "a": 1}' | python json_formatter.py --values-only --sort-keys --minify
+# [1,2]  (values in sorted-key order)
+
 # Remove several key paths at once (the inverse of --pick)
 echo '{"user": {"name": "ada", "pw": "x"}, "city": "Paris", "xs": [10, 20, 30]}' | python json_formatter.py --omit user.pw --omit xs[0] --minify
 # {"user":{"name":"ada"},"city":"Paris","xs":[20,30]}
@@ -146,8 +152,9 @@ and the file's permissions are kept. All the formatting flags
 - It needs a **FILE**: reading from stdin has nothing to write back to.
 - It cannot be combined with `--check` (which prints nothing),
   `--query`/`--pick` (which would replace the file with only the
-  extracted value / picked paths), or `--diff` (which compares two
-  files). `--omit` does combine: the file is rewritten without the
+  extracted value / picked paths), `--keys-only`/`--values-only`
+  (which would replace it with only the keys/values), `--stats`,
+  or `--diff` (which compares two files). `--omit` does combine: the file is rewritten without the
   omitted paths (handy for redacting a secret key in place), and a
   path that does not resolve leaves the file untouched.
 - In `--jsonl` mode the file is only rewritten when **every** line is
@@ -163,7 +170,12 @@ would accept. An integer literal with more digits than Python's
 integer-string limit (4300 digits by default) is likewise a clean
 invalid-input error (exit 1; exit 2 in a schema file) instead of an
 uncaught traceback (v1.13.0 fix — `json.loads` raises a bare
-`ValueError` for it, not a `JSONDecodeError`).
+`ValueError` for it, not a `JSONDecodeError`). A number literal that
+overflows a float (`1e999`) is likewise rejected (v1.14.0 fix): it
+used to parse to infinity and be re-emitted as the invalid JSON
+`Infinity`, so `--check` passed a document whose formatted output
+this tool itself would reject. Underflow (`1e-999` → `0.0`) is still
+accepted, as ordinary float precision loss.
 
 ## JSON Lines mode (`--jsonl`)
 
@@ -271,7 +283,8 @@ echo '{"user": {"name": "ada", "age": 36, "pw": "x"}, "city": "Paris", "xs": [10
   document), `--tolerant`, `--dup-keys`, `--flatten` (the pick runs
   first, then the result is flattened), `--stats` (the summary
   describes the picked value), `--validate-schema-lite` (the picked
-  value is validated), and `--check` (every picked path must resolve).
+  value is validated), `--check` (every picked path must resolve),
+  and `--keys-only`/`--values-only` (applied to the picked document).
 - It cannot be combined with `--query` (both extract a sub-value —
   `--query` exactly one, `--pick` several), `--diff`, or `--in-place`
   (which would replace the file with only the picked paths): exit 2.
@@ -321,10 +334,48 @@ echo '{"user": {"name": "ada", "age": 36, "pw": "x"}, "city": "Paris", "xs": [10
   first, then the result is flattened), `--stats` (the summary
   describes the document after omitting), `--validate-schema-lite`
   (the document after omitting is validated), `--check` (every
-  omitted path must resolve), and `--in-place` (the file is rewritten
+  omitted path must resolve), `--keys-only`/`--values-only` (applied
+  after omitting), and `--in-place` (the file is rewritten
   without the omitted paths).
 - It cannot be combined with `--query` or `--pick` (select or remove,
   not both), or `--diff`: exit 2.
+
+## Top-level keys / values (`--keys-only` / `--values-only`) (v1.14.0)
+
+`--keys-only` replaces an object document with an array of its
+top-level keys, `--values-only` with an array of its top-level
+values, both in document order:
+
+```bash
+echo '{"b": 2, "a": {"x": 1}, "c": [3]}' | python json_formatter.py --keys-only
+# ["b", "a", "c"]  (pretty-printed, one per line)
+echo '{"b": 2, "a": {"x": 1}, "c": [3]}' | python json_formatter.py --values-only --sort-keys --minify
+# [{"x":1},2,[3]]
+```
+
+- **Top level only.** Nested objects inside the values are kept
+  whole; nothing is recursed into. An empty object gives `[]`.
+- **`--sort-keys` sorts the keys, and the values follow sorted-key
+  order** (second example above), so `--keys-only --sort-keys` and
+  `--values-only --sort-keys` always line up with each other.
+- **A top-level array or scalar is an error** (exit 1, e.g.
+  `error: --keys-only: top-level value must be a JSON object (got array)`;
+  in `--jsonl` mode the offending line is reported with its line
+  number and the rest still process) — it has no keys/values to
+  take, and inventing an answer would hide a wrong-shaped document.
+- **The transform runs last**, after `--query`/`--pick`/`--omit`,
+  `--merge`, and `--flatten`: `--query user --keys-only` lists the
+  keys of the extracted object, `--flatten --keys-only` lists the
+  flattened dot-notation keys. It composes with `--minify`,
+  `--sort-keys`, `--indent`, `--color`, `--jsonl` (per line),
+  `--tolerant`, `--dup-keys`, `--stats` (the summary describes the
+  resulting array, `size_bytes` its compact serialization), and
+  `--check` (the document must be an object).
+- `--keys-only` and `--values-only` **cannot be combined with each
+  other**, and neither combines with `--diff`, `--in-place` (which
+  would replace the file with only the keys/values, losing the
+  rest), or `--validate-schema-lite` (whose schemas describe
+  objects, and the result is always an array): exit 2.
 
 ## Comparing two files (`--diff`)
 
@@ -342,7 +393,8 @@ when they differ — the summary count (`# 3 differences`) goes to stderr.
 `true` vs `1` counts as a change (different JSON types), while `1` vs
 `1.0` does not (both JSON numbers). Long values are truncated in the
 output. `--diff` takes exactly two files; do not pass a positional FILE
-as well. `--diff` cannot be combined with `--query`, `--pick`, `--omit`, `--jsonl`,
+as well. `--diff` cannot be combined with `--query`, `--pick`, `--omit`,
+`--keys-only`, `--values-only`, `--jsonl`,
 `--check`, `--minify`, `--sort-keys`, or a non-default `--indent` — those
 flags only apply when formatting a single document, and combining them
 used to silently ignore the flag. `--dup-keys` does combine with
@@ -379,9 +431,10 @@ formatted output:
 The summary respects `--indent` and `--sort-keys` (`--stats --minify`
 prints it on one line). In `--jsonl` mode one compact summary line is
 printed per document, so the output stays line-delimited; a bad line is
-still reported with its line number and exits 1. With `--query`/`--pick`/`--omit`
-the summary describes the extracted/remaining value, and `size_bytes` is the byte
-length of that value serialized as compact JSON.
+still reported with its line number and exits 1. With
+`--query`/`--pick`/`--omit`/`--keys-only`/`--values-only`
+the summary describes the extracted/remaining/transformed value, and
+`size_bytes` is the byte length of that value serialized as compact JSON.
 
 `--stats` cannot be combined with `--check`, `--diff`, or `--in-place`
 (exit 2); invalid input still exits 1 with no output.
@@ -437,7 +490,8 @@ python json_formatter.py --merge base.json override.json
 - It composes with `--minify`, `--sort-keys`, `--indent`, `--stats`
   (whose summary describes the merged document; `size_bytes` is the
   byte length of the merged value serialized as compact JSON),
-  `--query`/`--pick`/`--omit` (which run against the merged result), `--check`,
+  `--query`/`--pick`/`--omit` (which run against the merged result),
+  `--keys-only`/`--values-only`, `--check`,
   `--tolerant`, `--dup-keys`, `--flatten`, and
   `--validate-schema-lite` (which validates the merged document). It
   cannot be combined with `--jsonl`, `--diff`, or `--in-place`
@@ -462,8 +516,9 @@ the empty key used to vanish, silently merging its contents into the
 top level). It composes with `--query`/`--pick`/`--omit`
 (the extraction/removal runs first, then the result is flattened),
 `--jsonl` (per line), `--minify`/`--sort-keys`/`--indent`, `--in-place`
-(which writes the flattened form back) and `--stats` (whose summary
-then describes the flattened value); it cannot be combined with
+(which writes the flattened form back), `--stats` (whose summary
+then describes the flattened value), and `--keys-only`/`--values-only`
+(applied to the flattened object); it cannot be combined with
 `--diff`.
 
 ## Validating against a small schema (`--validate-schema-lite`) (v1.10.0)
@@ -519,8 +574,9 @@ Rules:
   violations are reported per line on stderr with the line number, and
   the rest still process), **`--merge`** (the merged document is
   validated), `--tolerant`, and `--dup-keys`. It cannot be combined
-  with `--diff`, `--check`, `--stats`, `--flatten`, `--in-place`,
-  `--minify`, `--sort-keys`, or a non-default `--indent` (exit 2) —
+  with `--diff`, `--check`, `--stats`, `--flatten`, `--keys-only`,
+  `--values-only`, `--in-place`, `--minify`, `--sort-keys`, or a
+  non-default `--indent` (exit 2) —
   schema mode prints its own verdict, not formatted JSON, so those
   flags would be silently ignored, the same reason `--diff` rejects
   them.
@@ -541,7 +597,8 @@ digits) is never mistaken for syntax.
   any value, including empty, per the [NO_COLOR convention](https://no-color.org)
   — colour is disabled even with `--color`.
 - It composes with `--minify`, `--sort-keys`, `--indent`, `--jsonl`
-  (each document is coloured), `--query`, `--pick`, `--omit`, `--flatten`, and `--merge`.
+  (each document is coloured), `--query`, `--pick`, `--omit`,
+  `--flatten`, `--keys-only`/`--values-only`, and `--merge`.
 - It cannot be combined with `--check`, `--stats`, `--diff`,
   `--in-place`, or `--validate-schema-lite` (exit 2): those do not print
   formatted JSON to stdout, so colour would be silently ignored — or, with
@@ -557,8 +614,10 @@ real non-ASCII text stays unescaped.
 | Code | Meaning |
 |------|---------|
 | 0 | Success (or valid JSON with `--check`; identical documents with `--diff`; a document passing `--validate-schema-lite`, which prints `valid`) |
-| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query`/`--pick`/`--omit` path that does not resolve; also documents that differ with `--diff`; also a `--flatten` key collision; also a document that violates `--validate-schema-lite` |
-| 2 | Bad argument (e.g. negative `--indent`, malformed `--query`/`--pick`/`--omit` path, duplicate/overlapping/conflicting `--pick`/`--omit` paths, `--pick` combined with `--query`/`--diff`/`--in-place`, `--omit` combined with `--query`/`--pick`/`--diff`, `--diff` with a positional FILE, `--diff` combined with `--query`/`--pick`/`--omit`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`, `--merge` with fewer than two files or combined with `--jsonl`/`--diff`/`--in-place`, a `--merge` input whose top level is not a JSON object, a `--validate-schema-lite` conflict, `--color` combined with `--check`/`--stats`/`--diff`/`--in-place`/`--validate-schema-lite`, or a missing/invalid/malformed schema file) |
+| 1 | Invalid JSON, or input could not be read (in `--jsonl` mode: at least one line invalid); also a `--query`/`--pick`/`--omit` path that does not resolve; also a non-object document given `--keys-only`/`--values-only`; also documents that differ with `--diff`; also a `--flatten` key collision; also a document that violates `--validate-schema-lite` |
+| 2 | Bad argument (e.g. negative `--indent`, malformed `--query`/`--pick`/`--omit` path, duplicate/overlapping/conflicting `--pick`/`--omit` paths, `--pick` combined with `--query`/`--diff`/`--in-place`, `--omit` combined with `--query`/`--pick`/`--diff`,
+`--keys-only` combined with `--values-only`/`--diff`/`--in-place`/`--validate-schema-lite`
+(likewise `--values-only`), `--diff` with a positional FILE, `--diff` combined with `--query`/`--pick`/`--omit`/`--jsonl`/`--check`/`--minify`/`--sort-keys`/`--indent`/`--flatten`, `--merge` with fewer than two files or combined with `--jsonl`/`--diff`/`--in-place`, a `--merge` input whose top level is not a JSON object, a `--validate-schema-lite` conflict, `--color` combined with `--check`/`--stats`/`--diff`/`--in-place`/`--validate-schema-lite`, or a missing/invalid/malformed schema file) |
 
 Invalid JSON produces a clean one-line error on stderr, e.g.:
 
@@ -572,6 +631,6 @@ error: invalid JSON: Expecting property name enclosed in double quotes: line 1 c
 - **No comments or trailing commas.** Strict JSON only — JSONC/JSON5 input is rejected.
 - **Whole document in memory.** The entire input is read and parsed at once, so very large files (multiple GB) may use a lot of RAM.
 - **Duplicate keys are silently collapsed by default.** Like Python's `json` module, if an object contains the same key twice, only the last value is kept. Pass `--dup-keys` to get a warning per duplicate instead.
-- **Numbers are parsed as Python `int`/`float`.** Extremely large integers keep full precision, but very precise decimals may lose precision when re-serialized as floats.
+- **Numbers are parsed as Python `int`/`float`.** Extremely large integers keep full precision, but very precise decimals may lose precision when re-serialized as floats, and a literal that overflows a float (`1e999`) is rejected rather than re-emitted as invalid `Infinity`.
 - **Output goes to stdout by default.** Use shell redirection
   (`> out.json`) to save it, or `--in-place` to rewrite the input file.
